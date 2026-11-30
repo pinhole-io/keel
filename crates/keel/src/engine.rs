@@ -337,8 +337,15 @@ pub struct TurnClose {
 pub struct FinishDecision {
     /// Whether the turn may commit.
     pub allowed: bool,
-    /// Reason when blocked.
+    /// First failure, when the reply is not verified.
+    #[serde(default)]
     pub reason: Option<Feedback>,
+    /// Verified plain text. Present only when `allowed` is true.
+    #[serde(default)]
+    pub rendered_text: Option<String>,
+    /// One note per failed sentence.
+    #[serde(default)]
+    pub feedback: Vec<Feedback>,
 }
 
 /// A subagent handing work back.

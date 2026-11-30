@@ -1,10 +1,14 @@
 //! `Verifier` for the in-process engine, plus the remote client.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use keel_protocol::{Feedback, ReasonCode, SourceId, TrustTier, VerificationId};
+use keel_protocol::{
+    Claim, ClaimId, ClaimKind, Draft, DraftId, Feedback, IntentId, ReasonCode, Receipt, SourceId,
+    Status, TrustTier, VerificationId,
+};
 
 use crate::engine::{
     CallDecision, ChildReturn, Engine, EvidenceHit, EvidenceQuery, FinishDecision, Keel,
@@ -146,23 +150,22 @@ impl Verifier for Keel {
     }
 
     async fn before_finish(&self, turn: TurnClose) -> Result<FinishDecision, KeelError> {
-        let found = self
-            .engine
-            .store
-            .find_rendered(turn.session_id.as_str(), &turn.assistant_text)
-            .await?;
-        if found.is_some() {
+        let draft = reply_draft(&turn)?;
+        let receipt = judge::submit(&self.engine, draft, true).await?;
+        if receipt.status == Status::Verified {
             return Ok(FinishDecision {
                 allowed: true,
                 reason: None,
+                rendered_text: receipt.rendered_text,
+                feedback: Vec::new(),
             });
         }
+        let feedback = sentence_feedback(&turn.assistant_text, &receipt);
         Ok(FinishDecision {
             allowed: false,
-            reason: Some(simple(
-                ReasonCode::Ungrounded,
-                "no verified receipt for this text",
-            )),
+            reason: feedback.first().cloned(),
+            rendered_text: None,
+            feedback,
         })
     }
 
@@ -248,6 +251,93 @@ async fn register(engine: &Engine, raw: RawSource) -> Result<StoredSource, KeelE
         .append_ledger("source", &stored.source_id)
         .await?;
     Ok(stored)
+}
+
+fn reply_draft(turn: &TurnClose) -> Result<Draft, KeelError> {
+    let text = crate::normalizer::canonicalize(&turn.assistant_text);
+    let mut claims = Vec::new();
+    for (index, (start, end)) in crate::coverage::sentence_spans(&text)
+        .into_iter()
+        .enumerate()
+    {
+        let sentence = text[start..end].to_string();
+        if sentence.trim().is_empty() {
+            continue;
+        }
+        claims.push(Claim {
+            claim_id: ClaimId::new(format!("s{index}")).map_err(|_| invalid("claim id"))?,
+            kind: ClaimKind::Fact,
+            text: sentence,
+            premises: Vec::new(),
+            policy_ref: None,
+        });
+    }
+    let hash =
+        crate::hashutil::sha256_hex(format!("{}\n{text}", turn.session_id.as_str()).as_bytes());
+    Ok(Draft {
+        draft_id: DraftId::new(format!("r{}", &hash[..32])).map_err(|_| invalid("draft id"))?,
+        agent_id: turn.agent_id.clone(),
+        session_id: turn.session_id.clone(),
+        parent_agent_id: None,
+        intent: IntentId::new("reply").map_err(|_| invalid("intent"))?,
+        text,
+        claims,
+        expressions: BTreeMap::new(),
+        actions: Vec::new(),
+        inputs: Vec::new(),
+        allow_quarantined: Vec::new(),
+    })
+}
+
+fn sentence_feedback(text: &str, receipt: &Receipt) -> Vec<Feedback> {
+    let canonical = crate::normalizer::canonicalize(text);
+    let sentences = crate::coverage::sentence_spans(&canonical);
+    receipt
+        .feedback
+        .iter()
+        .map(|item| Feedback {
+            claim_id: item.claim_id.clone(),
+            reason_code: item.reason_code,
+            detail: sentence_of(item, &canonical, &sentences),
+            missing: item.missing.clone(),
+        })
+        .collect()
+}
+
+fn sentence_of(item: &Feedback, text: &str, sentences: &[(usize, usize)]) -> String {
+    if let Some((start, end)) = quantity_span(&item.detail) {
+        if let Some(sentence) = sentences
+            .iter()
+            .find(|(sentence_start, sentence_end)| start >= *sentence_start && end <= *sentence_end)
+        {
+            return text[sentence.0..sentence.1].trim().to_string();
+        }
+    }
+    if let Some(id) = &item.claim_id {
+        if let Some(index) = id
+            .as_str()
+            .strip_prefix('s')
+            .and_then(|raw| raw.parse::<usize>().ok())
+        {
+            if let Some((start, end)) = sentences.get(index) {
+                return text[*start..*end].trim().to_string();
+            }
+        }
+    }
+    item.detail.clone()
+}
+
+fn quantity_span(detail: &str) -> Option<(usize, usize)> {
+    let rest = detail.strip_prefix("raw quantity at ")?;
+    let (start, end) = rest.split_once("..")?;
+    Some((start.parse().ok()?, end.parse().ok()?))
+}
+
+fn invalid(detail: &str) -> KeelError {
+    KeelError::Blocked {
+        code: ReasonCode::InvalidDraft,
+        detail: detail.to_string(),
+    }
 }
 
 fn simple(code: ReasonCode, detail: &str) -> Feedback {

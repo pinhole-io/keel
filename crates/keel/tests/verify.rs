@@ -412,6 +412,81 @@ async fn a_missing_required_field_rejects_the_draft() {
     );
 }
 
+fn reply_policy(key: &SigningKey) -> Policy {
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        "reply".to_string(),
+        IntentRule {
+            required_fields: Vec::new(),
+            required_clauses: Vec::new(),
+            allow_empty_evidence: true,
+            ban_quantities: false,
+            ban_actions: true,
+        },
+    );
+    let mut policy = Policy {
+        policy_id: "reply".to_string(),
+        intents,
+        formulas: Vec::new(),
+        inferences: Vec::new(),
+        actions: Vec::new(),
+        fields: BTreeMap::new(),
+        tools: BTreeMap::new(),
+        limits: limits(),
+        approval: None,
+    };
+    match policy.sign(key) {
+        Ok(()) => policy,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn reply_engine() -> Keel {
+    let key = SigningKey::from_bytes(&[9u8; 32]);
+    must(
+        Keel::builder()
+            .store(Arc::new(MemoryStore::default()))
+            .decider(Arc::new(ScriptedDecider::permissive()))
+            .policy(reply_policy(&key), key.verifying_key())
+            .build(),
+    )
+}
+
+fn close(text: &str) -> keel::TurnClose {
+    keel::TurnClose {
+        session_id: must(keel::SessionId::new("sess")),
+        agent_id: must(keel::AgentId::new("agent")),
+        assistant_text: text.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_raw_number_names_only_that_sentence() {
+    let keel = reply_engine();
+    let decision = must(
+        keel.before_finish(close("The sky is clear. The count is 17."))
+            .await,
+    );
+    assert!(!decision.allowed);
+    assert_eq!(decision.feedback.len(), 1);
+    let note = &decision.feedback[0];
+    assert_eq!(note.reason_code, ReasonCode::RawQuantity);
+    assert!(note.detail.contains("17"));
+    assert!(note.detail.contains("count"));
+    assert!(!note.detail.contains("sky"));
+}
+
+#[tokio::test]
+async fn a_reply_with_no_quantity_is_verified() {
+    let keel = reply_engine();
+    let decision = must(keel.before_finish(close("The sky is clear.")).await);
+    assert!(decision.allowed);
+    assert!(decision.feedback.is_empty());
+    let rendered = decision.rendered_text.unwrap_or_default();
+    assert!(rendered.contains("The sky is clear."));
+    assert!(!rendered.contains("raw_quantity"));
+}
+
 #[test]
 fn lean_reports_when_the_binary_is_missing() {
     let checker = keel::LeanChecker {
