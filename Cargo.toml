@@ -1,0 +1,41 @@
+[workspace]
+members = [
+    "crates/keel-protocol",
+    "crates/keel",
+    "crates/keeld",
+    "crates/keel-pilot-books",
+    "crates/keel-pilot-refund",
+    "crates/keel-pilot-ops",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+async-trait = "0.1"
+ed25519-dalek = "2"
+hex = "0.4"
+icu_segmenter = "1.5"
+jiff = "0.2"
+keel = { path = "crates/keel" }
+keel-protocol = { path = "crates/keel-protocol" }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-rational = "0.4"
+num-traits = "0.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "io-std", "net", "fs"] }
+tracing = "0.1"
+
+[workspace.lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"
