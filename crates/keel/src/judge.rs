@@ -1,6 +1,6 @@
 //! Draft pipeline. One lane per claim, then an atomic join.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use keel_protocol::{
     ActionAuthorization, ActionDecision, Alternative, CheckRecord, Claim, ClaimKind, ClaimVerdict,
@@ -11,14 +11,14 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero;
 
-use crate::coverage::{cover_draft, raw_digit_spans, sentence_spans};
+use crate::coverage::{cover_draft, raw_digit_spans, reply_number_spans, sentence_spans};
 use crate::decide::{ChoiceAnswer, ChoiceCall, ChoiceOption, Decider};
 use crate::engine::Engine;
 use crate::error::{KeelError, StoreError};
 use crate::formula::{Arg, FunctionArgs, literals_match, parse_formula};
 use crate::hashutil::sha256_hex;
 use crate::ingest::{overlap_score, tier_parse};
-use crate::normalizer::canonicalize;
+use crate::normalizer::{ParseHints, canonicalize, parse_quantity};
 use crate::policy::Policy;
 use crate::quantity::{
     Quantity, format_fixed, format_grouped, parse_canonical_rational, round_half_even,
@@ -182,9 +182,16 @@ pub(crate) async fn submit_with(
         keys: Vec::new(),
         answers: Vec::new(),
     };
-    if let Err(span) = classify_digits(engine, decider, &draft, &sources, &mut transcripts).await? {
-        let detail = format!("raw quantity at {}..{}", span.start, span.end);
-        return rejected(engine, &draft, ReasonCode::RawQuantity, &detail, persist).await;
+    let failed_spans = if draft.intent.as_str() == "reply" {
+        classify_reply_numbers(engine, decider, &draft, &sources, &mut transcripts).await?
+    } else {
+        match classify_digits(engine, decider, &draft, &sources, &mut transcripts).await? {
+            Ok(()) => Vec::new(),
+            Err(span) => vec![span],
+        }
+    };
+    if !failed_spans.is_empty() {
+        return rejected_quantities(engine, &draft, &failed_spans, persist).await;
     }
     for clause in &intent.required_clauses {
         let cited = draft.claims.iter().any(|claim| {
@@ -506,6 +513,146 @@ async fn classify_digits(
     Ok(Ok(()))
 }
 
+async fn classify_reply_numbers(
+    engine: &Engine,
+    decider: &dyn Decider,
+    draft: &Draft,
+    sources: &[StoredSource],
+    transcripts: &mut Transcripts,
+) -> Result<Vec<Span>, KeelError> {
+    let scripted = engine.thresholds.model_id == "scripted";
+    let mut failed = Vec::new();
+    for span in reply_number_spans(&draft.text) {
+        let slice = &draft.text[span.start..span.end];
+        if !scripted {
+            let sentence = sentence_around(&draft.text, span.start, span.end);
+            let data = format!("NUMERAL\n{slice}\nSENTENCE\n{sentence}");
+            let _ = ask(
+                engine,
+                decider,
+                transcripts,
+                "numeral_class",
+                &data,
+                &[
+                    ("quantity", "quantity"),
+                    ("identifier", "identifier"),
+                    ("date", "date"),
+                    ("ordinal", "ordinal"),
+                    ("version", "version"),
+                ],
+            )
+            .await?;
+        }
+        if !number_in_sources(slice, sources) {
+            failed.push(span);
+        }
+    }
+    Ok(failed)
+}
+
+fn sentence_around(text: &str, start: usize, end: usize) -> String {
+    sentence_spans(text)
+        .into_iter()
+        .find(|(sentence_start, sentence_end)| start >= *sentence_start && end <= *sentence_end)
+        .map(|(sentence_start, sentence_end)| text[sentence_start..sentence_end].trim().to_string())
+        .unwrap_or_else(|| text[start..end].to_string())
+}
+
+fn number_in_sources(slice: &str, sources: &[StoredSource]) -> bool {
+    if sources
+        .iter()
+        .any(|source| contains_bounded(&source.text, slice))
+    {
+        return true;
+    }
+    let Ok(quantity) = parse_quantity(slice, &ParseHints::default()) else {
+        return false;
+    };
+    sources.iter().any(|source| {
+        source
+            .numbers
+            .iter()
+            .any(|number| quantity_of(number).is_some_and(|stored| stored.value == quantity.value))
+    })
+}
+
+fn contains_bounded(text: &str, slice: &str) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(slice) {
+        let at = from + offset;
+        let before = at == 0 || !text.as_bytes()[at - 1].is_ascii_digit();
+        let after_at = at + slice.len();
+        let after = after_at >= text.len() || !text.as_bytes()[after_at].is_ascii_digit();
+        if before && after {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+async fn rejected_quantities(
+    engine: &Engine,
+    draft: &Draft,
+    spans: &[Span],
+    persist: bool,
+) -> Result<Receipt, KeelError> {
+    let sentences = sentence_spans(&draft.text);
+    let mut feedback = Vec::new();
+    let mut seen = BTreeSet::new();
+    for span in spans {
+        let key = sentences
+            .iter()
+            .find(|(start, end)| span.start >= *start && span.end <= *end)
+            .copied()
+            .unwrap_or((span.start, span.end));
+        if !seen.insert(key) {
+            continue;
+        }
+        feedback.push(note(
+            None,
+            ReasonCode::RawQuantity,
+            &format!("raw quantity at {}..{}", span.start, span.end),
+        ));
+    }
+    rejected_notes(engine, draft, feedback, persist).await
+}
+
+async fn rejected_notes(
+    engine: &Engine,
+    draft: &Draft,
+    feedback: Vec<Feedback>,
+    persist: bool,
+) -> Result<Receipt, KeelError> {
+    let verification_id = VerificationId::new(format!(
+        "v_reject_{}",
+        engine
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+    .map_err(|_| KeelError::Store("id".to_string()))?;
+    let receipt = Receipt {
+        verification_id,
+        draft_id: draft.draft_id.clone(),
+        status: Status::Rejected,
+        rendered_text: None,
+        render: None,
+        claims: Vec::new(),
+        actions: Vec::new(),
+        feedback,
+        provenance: Provenance {
+            depends_on: draft.inputs.clone(),
+        },
+    };
+    if persist {
+        record_counters(engine, &engine.policy, draft, &[], Status::Rejected).await?;
+    }
+    Ok(receipt)
+}
+
 struct ClaimView<'a> {
     draft: &'a Draft,
     claim: &'a Claim,
@@ -530,7 +677,12 @@ async fn judge_claim(
         return judge_math(engine, policy, draft, claim, sources, transcripts).await;
     }
     let tokens = token_bodies(&claim.text);
-    if tokens.is_empty() && intent.allow_empty_evidence && !intent.ban_quantities {
+    let scripted = engine.thresholds.model_id == "scripted";
+    if tokens.is_empty()
+        && intent.allow_empty_evidence
+        && !intent.ban_quantities
+        && (scripted || sources.is_empty())
+    {
         return Ok(verdict(
             claim,
             Verdict::Grounded,
@@ -1513,6 +1665,9 @@ async fn register_receipt_source(
         .reduce(TrustTier::min)
         .unwrap_or(TrustTier::Verified);
     let text = receipt.rendered_text.clone().unwrap_or_default();
+    if text.trim().is_empty() {
+        return Ok(());
+    }
     let raw = crate::ingest::RawSource {
         source_id: Some(receipt.verification_id.to_string()),
         adapter_id: "receipt".to_string(),
@@ -1531,7 +1686,7 @@ async fn register_receipt_source(
             locale: Some("us".to_string()),
         },
     };
-    let mut stored = crate::ingest::ingest(&raw, &engine.policy)?;
+    let mut stored = crate::ingest::ingest_lenient(&raw, &engine.policy)?;
     stored.trust_tier = "verified".to_string();
     stored.floor_tier = crate::ingest::tier_name(floor);
     engine.store.put_source(stored).await?;

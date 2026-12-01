@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use keel::{
     ActionMode, ActionRule, Bounds, Claim, ClaimKind, Draft, Executor, FieldRule, FormulaRule,
-    FormulaTest, IntentRule, InvariantChecker, Keel, Limits, MemoryStore, Policy, RawBody,
-    RawSource, ReasonCode, ScriptedDecider, Status, ToolRule, TrustTier, Verifier,
+    FormulaTest, IntentRule, InvariantChecker, Keel, KeelError, Limits, MemoryStore, Policy,
+    RawBody, RawSource, ReasonCode, ScriptedDecider, Status, ToolResult, ToolRule, TrustTier,
+    Verifier,
 };
 use serde_json::json;
 
@@ -457,6 +458,7 @@ fn close(text: &str) -> keel::TurnClose {
         session_id: must(keel::SessionId::new("sess")),
         agent_id: must(keel::AgentId::new("agent")),
         assistant_text: text.to_string(),
+        inputs: Vec::new(),
     }
 }
 
@@ -485,6 +487,89 @@ async fn a_reply_with_no_quantity_is_verified() {
     let rendered = decision.rendered_text.unwrap_or_default();
     assert!(rendered.contains("The sky is clear."));
     assert!(!rendered.contains("raw_quantity"));
+}
+
+fn tool_result(body: serde_json::Value) -> ToolResult {
+    ToolResult {
+        tool: "read".to_string(),
+        ok: true,
+        body,
+        session_id: must(keel::SessionId::new("sess")),
+        agent_id: must(keel::AgentId::new("agent")),
+    }
+}
+
+#[tokio::test]
+async fn tool_prose_ingests_and_a_scalar_stays_strict() {
+    let keel = reply_engine();
+    let stored = must(
+        keel.after_tool(tool_result(json!(
+            {"text": "fn harnv2() { let port = 4097; }\n"}
+        )))
+        .await,
+    );
+    assert!(stored.text.contains("harnv2"));
+    assert!(stored.text.contains("4097"));
+    for scalar in ["4.200", "4.2K"] {
+        match keel.after_tool(tool_result(json!({"count": scalar}))).await {
+            Err(KeelError::Blocked { code, .. }) => assert_eq!(code, ReasonCode::AmbiguousNumber),
+            Ok(_) => panic!("{scalar} was stored"),
+            Err(err) => panic!("{err}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reply_grounded_in_tool_output_is_verified() {
+    let keel = reply_engine();
+    let stored = must(
+        keel.after_tool(tool_result(json!(
+            {"text": "edition 2024\nrust-version 1.95\nlisten 127.0.0.1:4097\n"}
+        )))
+        .await,
+    );
+    let mut turn = close(
+        "The edition is 2024. The rust-version is 1.95. The server listens on 127.0.0.1:4097.",
+    );
+    turn.inputs = vec![must(keel::SourceId::new(stored.source_id))];
+    let decision = must(keel.before_finish(turn).await);
+    assert!(decision.allowed, "{:?}", decision.feedback);
+}
+
+#[tokio::test]
+async fn one_fabricated_number_names_only_that_sentence() {
+    let keel = reply_engine();
+    let stored = must(
+        keel.after_tool(tool_result(json!({"text": "edition 2024\n"})))
+            .await,
+    );
+    let mut turn = close("The edition is 2024. The count is 17.");
+    turn.inputs = vec![must(keel::SourceId::new(stored.source_id))];
+    let decision = must(keel.before_finish(turn).await);
+    assert!(!decision.allowed);
+    assert_eq!(decision.feedback.len(), 1);
+    let note = &decision.feedback[0];
+    assert!(note.detail.contains("17"));
+    assert!(note.detail.contains("count"));
+    assert!(!note.detail.contains("edition"));
+}
+
+#[tokio::test]
+async fn two_fabricated_numbers_name_both_sentences() {
+    let keel = reply_engine();
+    let decision = must(
+        keel.before_finish(close("The count is 17. The port is 9."))
+            .await,
+    );
+    assert!(!decision.allowed);
+    assert_eq!(decision.feedback.len(), 2);
+    let details = decision
+        .feedback
+        .iter()
+        .map(|item| item.detail.as_str())
+        .collect::<Vec<_>>();
+    assert!(details.iter().any(|detail| detail.contains("17")));
+    assert!(details.iter().any(|detail| detail.contains("9")));
 }
 
 #[test]

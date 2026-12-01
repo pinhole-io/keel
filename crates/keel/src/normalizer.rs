@@ -298,23 +298,65 @@ pub fn extract_numbers(
     hints: &ParseHints,
     label: &str,
 ) -> Result<Vec<FoundNumber>, Ambiguity> {
+    scan_numbers(text, hints, label, true).map_err(|err| err.unwrap_or(Ambiguity::Separator))
+}
+
+/// Scan canonical text and keep every exact quantity.
+///
+/// An identifier, a version, or an address is skipped. A failed quantity does not
+/// fail the rest of the scan.
+pub fn extract_numbers_lenient(text: &str, hints: &ParseHints, label: &str) -> Vec<FoundNumber> {
+    scan_numbers(text, hints, label, false).unwrap_or_default()
+}
+
+/// True when `text` is one numeric token, not a sentence or a path.
+pub(crate) fn is_numeric_scalar(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains(' ') {
+        return false;
+    }
+    if trimmed.matches('.').count() > 1 {
+        return false;
+    }
+    let end = scan_candidate(trimmed, 0);
+    end == trimmed.len() && looks_numeric(trimmed)
+}
+
+fn scan_numbers(
+    text: &str,
+    hints: &ParseHints,
+    label: &str,
+    strict: bool,
+) -> Result<Vec<FoundNumber>, Option<Ambiguity>> {
     let mut found = Vec::new();
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index].is_ascii_digit() || is_word_start(text, index) {
+        if is_number_start(text, index) {
             let end = scan_candidate(text, index);
             let slice = &text[index..end];
             if looks_numeric(slice) {
-                let quantity = parse_quantity(slice, hints)?;
-                found.push(FoundNumber {
-                    start: index,
-                    end,
-                    quantity,
-                    label: label.to_string(),
-                });
-                index = end;
-                continue;
+                if slice.matches('.').count() > 1 {
+                    index = end;
+                    continue;
+                }
+                match parse_quantity(slice, hints) {
+                    Ok(quantity) => {
+                        found.push(FoundNumber {
+                            start: index,
+                            end,
+                            quantity,
+                            label: label.to_string(),
+                        });
+                        index = end;
+                        continue;
+                    }
+                    Err(err) if strict => return Err(Some(err)),
+                    Err(_) => {
+                        index = end;
+                        continue;
+                    }
+                }
             }
         }
         index += text[index..]
@@ -326,19 +368,41 @@ pub fn extract_numbers(
     Ok(found)
 }
 
+fn is_number_start(text: &str, index: usize) -> bool {
+    let bytes = text.as_bytes();
+    if index >= bytes.len() {
+        return false;
+    }
+    if bytes[index].is_ascii_digit() {
+        return index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+    }
+    is_word_start(text, index)
+}
+
 fn is_word_start(text: &str, index: usize) -> bool {
-    let ch = text[index..].chars().next();
-    let Some(ch) = ch else {
+    if !text.is_char_boundary(index) {
+        return false;
+    }
+    let rest = &text[index..];
+    let Some(ch) = rest.chars().next() else {
         return false;
     };
     if !ch.is_ascii_alphabetic() {
         return false;
     }
-    if index == 0 {
-        return true;
+    if index > 0
+        && text[..index]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+    {
+        return false;
     }
-    let prev = text[..index].chars().next_back();
-    prev.is_some_and(|ch| !ch.is_ascii_alphabetic())
+    let word = rest
+        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    is_number_word(&word.to_ascii_lowercase())
 }
 
 fn looks_numeric(slice: &str) -> bool {

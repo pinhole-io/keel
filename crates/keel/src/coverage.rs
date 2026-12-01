@@ -107,6 +107,80 @@ pub fn raw_digit_spans(text: &str) -> Vec<Span> {
     spans
 }
 
+/// Number, version, and address spans in a reply.
+///
+/// A markdown list marker such as `1. ` at the start of a line is not a quantity.
+pub fn reply_number_spans(text: &str) -> Vec<Span> {
+    let masked = mask_tokens(text);
+    let bytes = masked.as_bytes();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = list_marker_end(&masked, index) {
+            index = end;
+            continue;
+        }
+        if bytes[index].is_ascii_digit()
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric())
+        {
+            let start = index;
+            index = extend_number(bytes, index);
+            spans.push(Span { start, end: index });
+            continue;
+        }
+        index += 1;
+    }
+    spans
+}
+
+fn list_marker_end(text: &str, index: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+        return None;
+    }
+    let line_start = text[..index].rfind('\n').map(|at| at + 1).unwrap_or(0);
+    if text[line_start..index]
+        .chars()
+        .any(|ch| !ch.is_whitespace())
+    {
+        return None;
+    }
+    let mut end = index;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'.')
+        && bytes
+            .get(end + 1)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        Some(end + 1)
+    } else {
+        None
+    }
+}
+
+fn extend_number(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    loop {
+        if end < bytes.len()
+            && matches!(bytes[end], b'.' | b',' | b':')
+            && bytes.get(end + 1).is_some_and(|byte| byte.is_ascii_digit())
+        {
+            end += 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    end
+}
+
 #[cfg(test)]
 mod tests {
     use super::{mask_tokens, raw_digit_spans};
@@ -116,5 +190,17 @@ mod tests {
         let text = "total {{n:7f3a1b2c3d4e5f60}} only";
         assert!(raw_digit_spans(&mask_tokens(text)).is_empty() || raw_digit_spans(text).is_empty());
         assert!(raw_digit_spans("total 12").len() == 1);
+    }
+
+    #[test]
+    fn a_reply_keeps_a_version_together_and_skips_a_list_marker() {
+        let spans =
+            super::reply_number_spans("rust-version 1.95\n1. Export a key.\nport 127.0.0.1:4097");
+        let text = "rust-version 1.95\n1. Export a key.\nport 127.0.0.1:4097";
+        let slices: Vec<&str> = spans
+            .iter()
+            .map(|span| &text[span.start..span.end])
+            .collect();
+        assert_eq!(slices, vec!["1.95", "127.0.0.1:4097"]);
     }
 }

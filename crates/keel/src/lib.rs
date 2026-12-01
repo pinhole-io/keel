@@ -60,6 +60,23 @@ pub fn open_sqlite(
             detail: "unknown model id".to_string(),
         });
     }
+    open_sqlite_with(
+        db,
+        policy_bytes,
+        verifying_key_hex,
+        Arc::new(ScriptedDecider::permissive()),
+        Thresholds::scripted(),
+    )
+}
+
+/// Open one SQLite store with a caller-supplied decider.
+pub fn open_sqlite_with(
+    db: &std::path::Path,
+    policy_bytes: &[u8],
+    verifying_key_hex: &str,
+    decider: Arc<dyn Decider>,
+    thresholds: Thresholds,
+) -> Result<Keel, KeelError> {
     let policy = serde_json::from_slice(policy_bytes).map_err(|_| KeelError::Signature)?;
     let decoded = hex::decode(verifying_key_hex.trim()).map_err(|_| KeelError::Signature)?;
     if decoded.len() != 32 {
@@ -71,9 +88,9 @@ pub fn open_sqlite(
     let store = SqliteStore::open(db).map_err(|err| KeelError::Store(err.to_string()))?;
     Keel::builder()
         .store(Arc::new(store))
-        .decider(Arc::new(ScriptedDecider::permissive()))
+        .decider(decider)
         .policy(policy, key)
-        .thresholds(Thresholds::scripted())
+        .thresholds(thresholds)
         .build()
 }
 

@@ -330,6 +330,9 @@ pub struct TurnClose {
     pub agent_id: AgentId,
     /// User-facing text.
     pub assistant_text: String,
+    /// Tool sources registered for this conversation.
+    #[serde(default)]
+    pub inputs: Vec<SourceId>,
 }
 
 /// Finish decision.

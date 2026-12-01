@@ -168,6 +168,13 @@ impl Thresholds {
         }
     }
 
+    /// Same floors as [`Self::scripted`] for a named model.
+    pub fn for_model(model_id: impl Into<String>) -> Self {
+        let mut thresholds = Self::scripted();
+        thresholds.model_id = model_id.into();
+        thresholds
+    }
+
     /// Floor for a check. An unknown check uses 1.0 so it fails closed.
     pub fn floor(&self, check: &str) -> f64 {
         self.by_check.get(check).copied().unwrap_or(1.0)

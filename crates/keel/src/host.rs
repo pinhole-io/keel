@@ -255,25 +255,43 @@ async fn register(engine: &Engine, raw: RawSource) -> Result<StoredSource, KeelE
 
 fn reply_draft(turn: &TurnClose) -> Result<Draft, KeelError> {
     let text = crate::normalizer::canonicalize(&turn.assistant_text);
+    let spans = crate::coverage::sentence_spans(&text);
     let mut claims = Vec::new();
-    for (index, (start, end)) in crate::coverage::sentence_spans(&text)
-        .into_iter()
-        .enumerate()
-    {
-        let sentence = text[start..end].to_string();
-        if sentence.trim().is_empty() {
+    let mut index = 0;
+    while index < spans.len() {
+        if text[spans[index].0..spans[index].1].trim().is_empty() {
+            index += 1;
             continue;
         }
+        let start = spans[index].0;
+        let mut end_index = index;
+        while end_index + 1 < spans.len() && !claim_is_unique(&text, start, spans[end_index].1) {
+            end_index += 1;
+        }
+        let sentence = text[start..spans[end_index].1].to_string();
+        let claim_id = if end_index == index {
+            format!("s{index}")
+        } else {
+            format!("s{index}-{end_index}")
+        };
         claims.push(Claim {
-            claim_id: ClaimId::new(format!("s{index}")).map_err(|_| invalid("claim id"))?,
+            claim_id: ClaimId::new(claim_id).map_err(|_| invalid("claim id"))?,
             kind: ClaimKind::Fact,
             text: sentence,
             premises: Vec::new(),
             policy_ref: None,
         });
+        index = end_index + 1;
     }
-    let hash =
-        crate::hashutil::sha256_hex(format!("{}\n{text}", turn.session_id.as_str()).as_bytes());
+    let sources = turn
+        .inputs
+        .iter()
+        .map(|id| id.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hash = crate::hashutil::sha256_hex(
+        format!("{}\n{text}\n{sources}", turn.session_id.as_str()).as_bytes(),
+    );
     Ok(Draft {
         draft_id: DraftId::new(format!("r{}", &hash[..32])).map_err(|_| invalid("draft id"))?,
         agent_id: turn.agent_id.clone(),
@@ -284,7 +302,7 @@ fn reply_draft(turn: &TurnClose) -> Result<Draft, KeelError> {
         claims,
         expressions: BTreeMap::new(),
         actions: Vec::new(),
-        inputs: Vec::new(),
+        inputs: turn.inputs.clone(),
         allow_quarantined: Vec::new(),
     })
 }
@@ -314,17 +332,40 @@ fn sentence_of(item: &Feedback, text: &str, sentences: &[(usize, usize)]) -> Str
         }
     }
     if let Some(id) = &item.claim_id {
-        if let Some(index) = id
-            .as_str()
-            .strip_prefix('s')
-            .and_then(|raw| raw.parse::<usize>().ok())
-        {
-            if let Some((start, end)) = sentences.get(index) {
-                return text[*start..*end].trim().to_string();
-            }
+        if let Some(sentence) = claim_sentence(id.as_str(), text, sentences) {
+            return sentence;
         }
     }
     item.detail.clone()
+}
+
+/// A claim covers one ICU sentence, or several when one sentence is not unique.
+fn claim_is_unique(text: &str, start: usize, end: usize) -> bool {
+    let sentence = &text[start..end];
+    if sentence.trim().is_empty() {
+        return false;
+    }
+    match text.find(sentence) {
+        Some(found) if found == start => !text[end..].contains(sentence),
+        _ => false,
+    }
+}
+
+fn claim_sentence(id: &str, text: &str, sentences: &[(usize, usize)]) -> Option<String> {
+    let rest = id.strip_prefix('s')?;
+    let (first, last) = match rest.split_once('-') {
+        Some((first, last)) => (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?),
+        None => {
+            let index = rest.parse::<usize>().ok()?;
+            (index, index)
+        }
+    };
+    let (start, _) = sentences.get(first)?;
+    let (_, end) = sentences.get(last)?;
+    if start > end {
+        return None;
+    }
+    Some(text[*start..*end].trim().to_string())
 }
 
 fn quantity_span(detail: &str) -> Option<(usize, usize)> {
@@ -408,4 +449,38 @@ pub fn citation_markdown(doc: &keel_protocol::RenderDocument) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reply_draft;
+    use crate::engine::TurnClose;
+    use keel_protocol::{AgentId, SessionId};
+
+    #[test]
+    fn a_list_marker_that_appears_twice_stays_covered() {
+        let turn = TurnClose {
+            session_id: match SessionId::new("session") {
+                Ok(id) => id,
+                Err(_) => panic!("session id"),
+            },
+            agent_id: match AgentId::new("agent") {
+                Ok(id) => id,
+                Err(_) => panic!("agent id"),
+            },
+            assistant_text: "Use resolver 2. Members follow.\n\n2. Run the server.\n".to_string(),
+            inputs: Vec::new(),
+        };
+        let draft = match reply_draft(&turn) {
+            Ok(draft) => draft,
+            Err(_) => panic!("draft"),
+        };
+        assert!(crate::coverage::cover_draft(&draft).is_ok());
+        assert!(
+            draft
+                .claims
+                .iter()
+                .any(|claim| claim.text.contains("Run the server"))
+        );
+    }
 }

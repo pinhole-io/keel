@@ -8,7 +8,10 @@ use serde_json::Value;
 
 use crate::error::KeelError;
 use crate::hashutil::{NORMALIZER_VERSION, number_token_id, sha256_hex, source_hash};
-use crate::normalizer::{Locale, ParseHints, canonicalize, extract_numbers, parse_quantity};
+use crate::normalizer::{
+    Locale, ParseHints, canonicalize, extract_numbers, extract_numbers_lenient, is_numeric_scalar,
+    parse_quantity,
+};
 use crate::policy::Policy;
 use crate::record::{StoredNumber, StoredSource};
 
@@ -74,6 +77,21 @@ pub enum RawBody {
 
 /// Normalize `raw` with the deployment field registry.
 pub fn ingest(raw: &RawSource, policy: &Policy) -> Result<StoredSource, KeelError> {
+    ingest_inner(raw, policy, false)
+}
+
+/// Normalize `raw`, and keep prose when a number inside it is ambiguous.
+///
+/// A numeric field and a numeric scalar still fail closed.
+pub fn ingest_lenient(raw: &RawSource, policy: &Policy) -> Result<StoredSource, KeelError> {
+    ingest_inner(raw, policy, true)
+}
+
+fn ingest_inner(
+    raw: &RawSource,
+    policy: &Policy,
+    lenient_text: bool,
+) -> Result<StoredSource, KeelError> {
     let (text, numbers) = match &raw.body {
         RawBody::Json(value) => json_text(value, policy)?,
         RawBody::Text { text, locale } => {
@@ -85,8 +103,12 @@ pub fn ingest(raw: &RawSource, policy: &Policy) -> Result<StoredSource, KeelErro
                 ..ParseHints::default()
             };
             let text = canonicalize(text);
-            let found = extract_numbers(&text, &hints, "")
-                .map_err(|_| blocked(ReasonCode::AmbiguousNumber, "ambiguous number in text"))?;
+            let found = if lenient_text {
+                extract_numbers_lenient(&text, &hints, "")
+            } else {
+                extract_numbers(&text, &hints, "")
+                    .map_err(|_| blocked(ReasonCode::AmbiguousNumber, "ambiguous number in text"))?
+            };
             (text, found_to_stored_later(found))
         }
         RawBody::Attestation {
@@ -178,6 +200,15 @@ fn json_text(value: &Value, policy: &Policy) -> Result<(String, Vec<NumberSpan>)
             cursor = end;
         }
     }
+    for found in extract_numbers_lenient(&text, &ParseHints::default(), "") {
+        let inside = numbers
+            .iter()
+            .any(|(_, start, end, _, _)| found.start >= *start && found.end <= *end);
+        if inside {
+            continue;
+        }
+        numbers.push((found.quantity, found.start, found.end, found.label, None));
+    }
     Ok((text, numbers))
 }
 
@@ -207,15 +238,18 @@ fn walk(
             push_number(lines, path, &number.to_string(), policy)?;
         }
         Value::String(text) => {
-            if parse_quantity(text, &hints_for(path, policy)).is_ok() {
-                push_number(lines, path, text, policy)?;
-            } else if text.chars().any(|ch| ch.is_ascii_digit())
-                && parse_quantity(text, &ParseHints::default()).is_err()
-            {
-                return Err(blocked(
-                    ReasonCode::AmbiguousNumber,
-                    "ambiguous number in json",
-                ));
+            let key = path.rsplit('.').next().unwrap_or(path);
+            let hints = hints_for(path, policy);
+            let scalar = policy.fields.contains_key(key) || is_numeric_scalar(text);
+            if scalar {
+                if parse_quantity(text.trim(), &hints).is_ok() {
+                    push_number(lines, path, text.trim(), policy)?;
+                } else {
+                    return Err(blocked(
+                        ReasonCode::AmbiguousNumber,
+                        "ambiguous number in json",
+                    ));
+                }
             } else {
                 lines.push((format!("{path}: {text}"), None, path.to_string(), None, ()));
             }
