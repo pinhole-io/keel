@@ -309,17 +309,66 @@ pub fn extract_numbers_lenient(text: &str, hints: &ParseHints, label: &str) -> V
     scan_numbers(text, hints, label, false).unwrap_or_default()
 }
 
-/// True when `text` is one numeric token, not a sentence or a path.
+/// True when `text` is one numeric token, not a sentence, a path, or an id.
+///
+/// A true result is parsed strictly. Hex ids, timestamps, and identifiers stay text.
 pub(crate) fn is_numeric_scalar(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains(' ') {
+    if trimmed.is_empty() || trimmed.contains('\n') {
         return false;
     }
-    if trimmed.matches('.').count() > 1 {
+    if parse_english_words(trimmed).is_some() {
+        return true;
+    }
+    let mut body = trimmed;
+    if let Some(inner) = body.strip_prefix('(')
+        && let Some(inner) = inner.strip_suffix(')')
+    {
+        body = inner.trim();
+    }
+    if let Some(inner) = body.strip_prefix('$') {
+        body = inner.trim();
+    }
+    if let Some(inner) = body.strip_prefix('+').or_else(|| body.strip_prefix('-')) {
+        body = inner.trim();
+    }
+    let lower = body.to_ascii_lowercase();
+    for suffix in [
+        "thousand", "million", "billion", "usd", "eur", "gbp", "k", "m", "b", "%",
+    ] {
+        if let Some(prefix) = lower.strip_suffix(suffix)
+            && !prefix.is_empty()
+            && prefix
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_digit())
+        {
+            body = &body[..prefix.len()];
+            break;
+        }
+    }
+    digit_core(body.trim())
+}
+
+fn digit_core(text: &str) -> bool {
+    if text.is_empty() {
         return false;
     }
-    let end = scan_candidate(trimmed, 0);
-    end == trimmed.len() && looks_numeric(trimmed)
+    let mut digits = 0;
+    let mut dots = 0;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch == '.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else if ch != ',' {
+            return false;
+        }
+    }
+    digits > 0
 }
 
 fn scan_numbers(
@@ -444,7 +493,7 @@ fn scan_candidate(text: &str, start: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ambiguity, Locale, ParseHints, parse_quantity};
+    use super::{Ambiguity, Locale, ParseHints, is_numeric_scalar, parse_quantity};
 
     fn hints() -> ParseHints {
         ParseHints::default()
@@ -474,6 +523,20 @@ mod tests {
         );
         assert_eq!(digits.value, grouped.value);
         assert_eq!(digits.value, words.value);
+    }
+
+    #[test]
+    fn a_scalar_is_a_number_and_an_id_is_not() {
+        assert!(is_numeric_scalar("4.200"));
+        assert!(is_numeric_scalar("4.2K"));
+        assert!(is_numeric_scalar("(100)"));
+        assert!(is_numeric_scalar("four thousand"));
+        assert!(!is_numeric_scalar("18ed3a6ea16f5357d"));
+        assert!(!is_numeric_scalar("2026-12-01T20:14:33.219Z"));
+        assert!(!is_numeric_scalar("call-1"));
+        assert!(!is_numeric_scalar("harnv2"));
+        assert!(!is_numeric_scalar("sha256"));
+        assert!(!is_numeric_scalar("v1"));
     }
 
     #[test]

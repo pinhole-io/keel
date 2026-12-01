@@ -11,7 +11,7 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero;
 
-use crate::coverage::{cover_draft, raw_digit_spans, reply_number_spans, sentence_spans};
+use crate::coverage::{FileCite, cover_draft, raw_digit_spans, reply_number_hits, sentence_spans};
 use crate::decide::{ChoiceAnswer, ChoiceCall, ChoiceOption, Decider};
 use crate::engine::Engine;
 use crate::error::{KeelError, StoreError};
@@ -522,10 +522,10 @@ async fn classify_reply_numbers(
 ) -> Result<Vec<Span>, KeelError> {
     let scripted = engine.thresholds.model_id == "scripted";
     let mut failed = Vec::new();
-    for span in reply_number_spans(&draft.text) {
-        let slice = &draft.text[span.start..span.end];
+    for hit in reply_number_hits(&draft.text) {
+        let slice = &draft.text[hit.span.start..hit.span.end];
         if !scripted {
-            let sentence = sentence_around(&draft.text, span.start, span.end);
+            let sentence = sentence_around(&draft.text, hit.span.start, hit.span.end);
             let data = format!("NUMERAL\n{slice}\nSENTENCE\n{sentence}");
             let _ = ask(
                 engine,
@@ -543,8 +543,12 @@ async fn classify_reply_numbers(
             )
             .await?;
         }
-        if !number_in_sources(slice, sources) {
-            failed.push(span);
+        let grounded = match &hit.citation {
+            Some(cite) => citation_in_sources(cite, sources),
+            None => number_in_sources(slice, sources),
+        };
+        if !grounded {
+            failed.push(hit.span);
         }
     }
     Ok(failed)
@@ -556,6 +560,68 @@ fn sentence_around(text: &str, start: usize, end: usize) -> String {
         .find(|(sentence_start, sentence_end)| start >= *sentence_start && end <= *sentence_end)
         .map(|(sentence_start, sentence_end)| text[sentence_start..sentence_end].trim().to_string())
         .unwrap_or_else(|| text[start..end].to_string())
+}
+
+fn citation_in_sources(cite: &FileCite, sources: &[StoredSource]) -> bool {
+    let needle = if cite.start_line == cite.end_line {
+        format!("{}:{}", cite.path, cite.start_line)
+    } else {
+        format!("{}:{}-{}", cite.path, cite.start_line, cite.end_line)
+    };
+    if sources
+        .iter()
+        .any(|source| contains_citation(&source.text, &needle))
+    {
+        return true;
+    }
+    sources.iter().any(|source| read_covers(source, cite))
+}
+
+fn contains_citation(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(needle) {
+        let at = from + offset;
+        let after = at + needle.len();
+        if bytes.get(after).is_some_and(|byte| byte.is_ascii_digit()) {
+            from = at + 1;
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn read_covers(source: &StoredSource, cite: &FileCite) -> bool {
+    if source.adapter_id != "tool:read" {
+        return false;
+    }
+    let mut path = None;
+    let mut start = None;
+    let mut lines = None;
+    for line in source.text.lines() {
+        if let Some(value) = line.strip_prefix("path: ") {
+            path = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("start: ") {
+            start = value.trim().parse::<u64>().ok();
+        } else if let Some(value) = line.strip_prefix("lines: ") {
+            lines = value.trim().parse::<u64>().ok();
+        }
+    }
+    let (Some(path), Some(start), Some(count)) = (path, start, lines) else {
+        return false;
+    };
+    if !paths_match(path, &cite.path) {
+        return false;
+    }
+    let end = start.saturating_add(count);
+    cite.start_line >= start && cite.end_line >= cite.start_line && cite.end_line < end
+}
+
+fn paths_match(stored: &str, cited: &str) -> bool {
+    stored == cited
+        || stored.ends_with(&format!("/{cited}"))
+        || cited.ends_with(&format!("/{stored}"))
 }
 
 fn number_in_sources(slice: &str, sources: &[StoredSource]) -> bool {

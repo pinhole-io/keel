@@ -349,6 +349,9 @@ pub struct FinishDecision {
     /// One note per failed sentence.
     #[serde(default)]
     pub feedback: Vec<Feedback>,
+    /// Receipt id when the reply is verified.
+    #[serde(default)]
+    pub verification_id: Option<VerificationId>,
 }
 
 /// A subagent handing work back.
@@ -375,6 +378,9 @@ pub struct ReturnDecision {
     pub reason: Option<Feedback>,
     /// Source id of registered notes.
     pub notes_source: Option<SourceId>,
+    /// Citable receipt source when the child reply is verified.
+    #[serde(default)]
+    pub receipt_source: Option<SourceId>,
 }
 
 /// Evidence lookup hit.

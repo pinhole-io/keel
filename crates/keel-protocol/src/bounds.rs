@@ -23,11 +23,11 @@ impl Default for Bounds {
     fn default() -> Self {
         Self {
             max_draft_bytes: 64 * 1024,
-            max_claims: 128,
-            max_sources: 32,
+            max_claims: 512,
+            max_sources: 128,
             max_source_bytes: 2 * 1024 * 1024,
             max_formula_depth: 16,
-            max_decider_calls: 256,
+            max_decider_calls: 512,
             max_candidates: 5,
         }
     }

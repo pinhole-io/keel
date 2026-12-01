@@ -572,6 +572,118 @@ async fn two_fabricated_numbers_name_both_sentences() {
     assert!(details.iter().any(|detail| detail.contains("9")));
 }
 
+#[tokio::test]
+async fn an_agent_id_ingests_and_a_strict_scalar_does_not() {
+    let keel = reply_engine();
+    let stored = must(
+        keel.after_tool(tool_result(json!({
+            "id": "18ed3a6ea16f5357d",
+            "created_at": "2026-12-01T20:14:33.219Z",
+            "call": "call-1"
+        })))
+        .await,
+    );
+    assert!(stored.text.contains("18ed3a6ea16f5357d"));
+    assert!(stored.text.contains("call-1"));
+    for scalar in ["4.200", "4.2K", "(100)"] {
+        match keel.after_tool(tool_result(json!({"count": scalar}))).await {
+            Err(KeelError::Blocked { code, .. }) => assert_eq!(code, ReasonCode::AmbiguousNumber),
+            Ok(_) => panic!("{scalar} was stored"),
+            Err(err) => panic!("{err}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_line_citation_uses_the_read_window() {
+    let keel = reply_engine();
+    let stored = must(
+        keel.after_tool(tool_result(json!({
+            "ok": true,
+            "path": "crates/harn/src/turns/hub.rs",
+            "text": "fn hub() {}\n",
+            "start": 400,
+            "lines": 20
+        })))
+        .await,
+    );
+    let hub = must(keel::SourceId::new(stored.source_id));
+    let mut cited = close("The handler is in crates/harn/src/turns/hub.rs:405.");
+    cited.inputs = vec![hub.clone()];
+    let decision = must(keel.before_finish(cited).await);
+    assert!(decision.allowed, "{:?}", decision.feedback);
+
+    let routes = must(
+        keel.after_tool(tool_result(json!({
+            "path": "src/routes.rs",
+            "text": "fn routes() {}\n",
+            "start": 1,
+            "lines": 100
+        })))
+        .await,
+    );
+    let mut range = close("The routes are in routes.rs:46-93.");
+    range.inputs = vec![must(keel::SourceId::new(routes.source_id))];
+    let decision = must(keel.before_finish(range).await);
+    assert!(decision.allowed, "{:?}", decision.feedback);
+
+    let mut missing = close("The handler is in hub.rs:9999.");
+    missing.inputs = vec![hub.clone()];
+    let decision = must(keel.before_finish(missing).await);
+    assert!(!decision.allowed);
+
+    let mut prose = close("The count is 17.");
+    prose.inputs = vec![hub];
+    let decision = must(keel.before_finish(prose).await);
+    assert!(!decision.allowed);
+}
+
+#[tokio::test]
+async fn a_verified_child_receipt_grounds_the_lead() {
+    let keel = reply_engine();
+    let stored = must(
+        keel.after_tool(tool_result(json!({"text": "the port is 4097\n"})))
+            .await,
+    );
+    let mut child = close("The port is 4097.");
+    child.inputs = vec![must(keel::SourceId::new(stored.source_id))];
+    let decision = must(keel.before_finish(child).await);
+    assert!(decision.allowed, "{:?}", decision.feedback);
+    let verification_id = match decision.verification_id {
+        Some(id) => id,
+        None => panic!("verified reply has no receipt"),
+    };
+    let returned = must(
+        keel.before_subagent_return(keel::ChildReturn {
+            session_id: must(keel::SessionId::new("sess")),
+            parent_agent_id: must(keel::AgentId::new("lead")),
+            child_agent_id: must(keel::AgentId::new("child")),
+            receipt_id: Some(verification_id),
+            notes: Some("see hub.rs:405 and call-1".to_string()),
+        })
+        .await,
+    );
+    assert!(returned.allowed);
+    let receipt_source = match returned.receipt_source {
+        Some(id) => id,
+        None => panic!("verified child has no receipt source"),
+    };
+    let mut lead = close("The port is 4097.");
+    lead.inputs = vec![receipt_source.clone()];
+    let decision = must(keel.before_finish(lead).await);
+    assert!(decision.allowed, "{:?}", decision.feedback);
+    let mut fabricated = close("The count is 99.");
+    fabricated.inputs = vec![receipt_source];
+    let decision = must(keel.before_finish(fabricated).await);
+    assert!(!decision.allowed);
+    let unverified = must(keel.before_finish(close("The count is 17.")).await);
+    assert!(!unverified.allowed);
+    assert!(unverified.verification_id.is_none());
+    let bare = close("The port is 4097.");
+    let decision = must(keel.before_finish(bare).await);
+    assert!(!decision.allowed);
+}
+
 #[test]
 fn lean_reports_when_the_binary_is_missing() {
     let checker = keel::LeanChecker {

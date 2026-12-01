@@ -158,6 +158,7 @@ impl Verifier for Keel {
                 reason: None,
                 rendered_text: receipt.rendered_text,
                 feedback: Vec::new(),
+                verification_id: Some(receipt.verification_id),
             });
         }
         let feedback = sentence_feedback(&turn.assistant_text, &receipt);
@@ -166,6 +167,7 @@ impl Verifier for Keel {
             reason: feedback.first().cloned(),
             rendered_text: None,
             feedback,
+            verification_id: None,
         })
     }
 
@@ -178,6 +180,7 @@ impl Verifier for Keel {
                 allowed: false,
                 reason: Some(simple(ReasonCode::Ungrounded, "subagent has no receipt")),
                 notes_source: None,
+                receipt_source: None,
             });
         };
         let Some(case) = self.engine.store.get_case(receipt_id.as_str()).await? else {
@@ -185,6 +188,7 @@ impl Verifier for Keel {
                 allowed: false,
                 reason: Some(simple(ReasonCode::SourceInvalid, "unknown receipt")),
                 notes_source: None,
+                receipt_source: None,
             });
         };
         if case.status != "verified" {
@@ -192,9 +196,14 @@ impl Verifier for Keel {
                 allowed: false,
                 reason: Some(simple(ReasonCode::Ungrounded, "receipt is not verified")),
                 notes_source: None,
+                receipt_source: None,
             });
         }
-        let notes_source = if let Some(notes) = child.notes {
+        let receipt_source = match self.engine.store.get_source(receipt_id.as_str()).await? {
+            Some(source) => SourceId::new(source.source_id).ok(),
+            None => None,
+        };
+        let notes_source = if let Some(notes) = child.notes.filter(|text| !text.trim().is_empty()) {
             let raw = RawSource {
                 source_id: None,
                 adapter_id: "notes".to_string(),
@@ -210,12 +219,12 @@ impl Verifier for Keel {
                 },
             };
             Some(
-                SourceId::new(register(&self.engine, raw).await?.source_id).map_err(|_| {
-                    KeelError::Blocked {
+                SourceId::new(register_lenient(&self.engine, raw).await?.source_id).map_err(
+                    |_| KeelError::Blocked {
                         code: ReasonCode::InvalidDraft,
                         detail: "notes".to_string(),
-                    }
-                })?,
+                    },
+                )?,
             )
         } else {
             None
@@ -224,12 +233,20 @@ impl Verifier for Keel {
             allowed: true,
             reason: None,
             notes_source,
+            receipt_source,
         })
     }
 }
 
 async fn register(engine: &Engine, raw: RawSource) -> Result<StoredSource, KeelError> {
-    let stored = ingest::ingest(&raw, &engine.policy)?;
+    store_source(engine, ingest::ingest(&raw, &engine.policy)?).await
+}
+
+async fn register_lenient(engine: &Engine, raw: RawSource) -> Result<StoredSource, KeelError> {
+    store_source(engine, ingest::ingest_lenient(&raw, &engine.policy)?).await
+}
+
+async fn store_source(engine: &Engine, stored: StoredSource) -> Result<StoredSource, KeelError> {
     if stored.text.len() > engine.bounds.max_source_bytes {
         return Err(KeelError::Blocked {
             code: ReasonCode::Bounds,

@@ -107,13 +107,29 @@ pub fn raw_digit_spans(text: &str) -> Vec<Span> {
     spans
 }
 
-/// Number, version, and address spans in a reply.
-///
-/// A markdown list marker such as `1. ` at the start of a line is not a quantity.
-pub fn reply_number_spans(text: &str) -> Vec<Span> {
+/// One number in a reply, with a file citation when the digits are a line.
+pub struct NumberHit {
+    /// Digit span.
+    pub span: Span,
+    /// `path:line` or `path:start-end` when the digits follow a path token.
+    pub citation: Option<FileCite>,
+}
+
+/// A `path:line` citation.
+pub struct FileCite {
+    /// Path token.
+    pub path: String,
+    /// First cited line.
+    pub start_line: u64,
+    /// Last cited line. Equal to `start_line` for one line.
+    pub end_line: u64,
+}
+
+/// Number spans in a reply, including file citations.
+pub fn reply_number_hits(text: &str) -> Vec<NumberHit> {
     let masked = mask_tokens(text);
     let bytes = masked.as_bytes();
-    let mut spans = Vec::new();
+    let mut hits = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         if let Some(end) = list_marker_end(&masked, index) {
@@ -124,13 +140,78 @@ pub fn reply_number_spans(text: &str) -> Vec<Span> {
             && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric())
         {
             let start = index;
-            index = extend_number(bytes, index);
-            spans.push(Span { start, end: index });
+            let mut end = extend_number(bytes, index);
+            let citation = file_cite(&masked, start, &mut end);
+            hits.push(NumberHit {
+                span: Span { start, end },
+                citation,
+            });
+            index = end;
             continue;
         }
         index += 1;
     }
-    spans
+    hits
+}
+
+/// Number, version, and address spans in a reply.
+///
+/// A markdown list marker such as `1. ` at the start of a line is not a quantity.
+#[cfg(test)]
+fn reply_number_spans(text: &str) -> Vec<Span> {
+    reply_number_hits(text)
+        .into_iter()
+        .map(|hit| hit.span)
+        .collect()
+}
+
+fn file_cite(text: &str, number_start: usize, end: &mut usize) -> Option<FileCite> {
+    if number_start == 0 || text.as_bytes().get(number_start - 1) != Some(&b':') {
+        return None;
+    }
+    let path = path_before(text, number_start - 1)?;
+    let start_line = text[number_start..*end].parse().ok()?;
+    let bytes = text.as_bytes();
+    let mut cursor = *end;
+    let mut end_line = start_line;
+    if bytes.get(cursor) == Some(&b'-')
+        && bytes
+            .get(cursor + 1)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        let range_start = cursor + 1;
+        let mut range_end = range_start;
+        while range_end < bytes.len() && bytes[range_end].is_ascii_digit() {
+            range_end += 1;
+        }
+        end_line = text[range_start..range_end].parse().ok()?;
+        cursor = range_end;
+    }
+    *end = cursor;
+    Some(FileCite {
+        path: path.to_string(),
+        start_line,
+        end_line,
+    })
+}
+
+fn path_before(text: &str, colon: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start = colon;
+    while start > 0 {
+        let ch = bytes[start - 1];
+        if ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'/' | b'_' | b'-') {
+            start -= 1;
+            continue;
+        }
+        break;
+    }
+    let path = &text[start..colon];
+    if path.contains('.') || path.contains('/') {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 fn list_marker_end(text: &str, index: usize) -> Option<usize> {
