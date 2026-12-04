@@ -16,7 +16,7 @@ use crate::decide::{Decider, Thresholds};
 use crate::error::KeelError;
 use crate::formula::FunctionLibrary;
 use crate::ingest::RawSource;
-use crate::policy::Policy;
+use crate::policy::{HybridVerifyingKey, Policy, PolicyVerifyingKey};
 use crate::quantity::Quantity;
 use crate::store::Store;
 
@@ -118,7 +118,7 @@ pub struct Builder {
     decider: Option<Arc<dyn Decider>>,
     shadow: Option<Arc<dyn Decider>>,
     policy: Option<Policy>,
-    key: Option<VerifyingKey>,
+    key: Option<PolicyVerifyingKey>,
     functions: FunctionLibrary,
     executors: BTreeMap<String, Arc<dyn Executor>>,
     checker: Arc<dyn InvariantChecker>,
@@ -169,6 +169,20 @@ impl Builder {
 
     /// Approved policy and the key that must verify it.
     pub fn policy(mut self, policy: Policy, key: VerifyingKey) -> Self {
+        self.policy = Some(policy);
+        self.key = Some(PolicyVerifyingKey::Ed25519(key));
+        self
+    }
+
+    /// Approved policy and the hybrid `Ed25519 + ML-DSA-65` key that must verify it.
+    pub fn policy_hybrid(mut self, policy: Policy, key: HybridVerifyingKey) -> Self {
+        self.policy = Some(policy);
+        self.key = Some(PolicyVerifyingKey::Hybrid(key));
+        self
+    }
+
+    /// Approved policy and either an Ed25519 or hybrid verifying key.
+    pub fn policy_with_key(mut self, policy: Policy, key: PolicyVerifyingKey) -> Self {
         self.policy = Some(policy);
         self.key = Some(key);
         self
@@ -238,7 +252,11 @@ impl Builder {
         })?;
         let policy = self.policy.ok_or(KeelError::Signature)?;
         let key = self.key.ok_or(KeelError::Signature)?;
-        if policy.verify_approval(&key).is_err() {
+        let verified = match &key {
+            PolicyVerifyingKey::Ed25519(ed) => policy.verify_approval(ed),
+            PolicyVerifyingKey::Hybrid(hybrid) => policy.verify_hybrid_approval(hybrid),
+        };
+        if verified.is_err() {
             return Err(KeelError::Signature);
         }
         if self.thresholds.model_id.is_empty() {

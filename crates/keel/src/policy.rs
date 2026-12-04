@@ -2,6 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use aws_lc_rs::rand as aws_rand;
+use aws_lc_rs::signature::{
+    KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use keel_protocol::ReasonCode;
 use serde::{Deserialize, Serialize};
@@ -142,10 +146,119 @@ pub enum SignatureAlgorithm {
     /// Ed25519 over canonical policy bytes.
     #[default]
     Ed25519,
+    /// Hybrid Ed25519 + ML-DSA-65 over domain-separated canonical policy bytes.
+    #[serde(rename = "ed25519_ml_dsa_65")]
+    Ed25519MlDsa65,
 }
 
 fn default_algorithm() -> SignatureAlgorithm {
     SignatureAlgorithm::Ed25519
+}
+
+const HYBRID_PUBKEY_MAGIC: &[u8; 5] = b"KHPK1";
+const HYBRID_SIG_MAGIC: &[u8; 5] = b"KHSG1";
+const HYBRID_DOMAIN_PREFIX: &[u8] = b"keel-policy-v2:";
+const ED25519_PUBKEY_LEN: usize = 32;
+const MLDSA65_PUBKEY_LEN: usize = 1952;
+const HYBRID_PUBKEY_LEN: usize =
+    HYBRID_PUBKEY_MAGIC.len() + ED25519_PUBKEY_LEN + MLDSA65_PUBKEY_LEN;
+const ED25519_SIG_LEN: usize = 64;
+const MLDSA65_SIG_LEN: usize = 3309;
+const HYBRID_SIG_LEN: usize = HYBRID_SIG_MAGIC.len() + ED25519_SIG_LEN + MLDSA65_SIG_LEN;
+
+/// Hybrid `Ed25519 + ML-DSA-65` signing keypair for policy approvals.
+pub struct HybridSigningKey {
+    ed25519: SigningKey,
+    mldsa65: PqdsaKeyPair,
+}
+
+impl HybridSigningKey {
+    /// Generate a fresh hybrid signing keypair.
+    pub fn generate() -> Result<Self, KeelError> {
+        let mut ed_seed = [0u8; 32];
+        aws_rand::fill(&mut ed_seed).map_err(|_| KeelError::Signature)?;
+        let ed25519 = SigningKey::from_bytes(&ed_seed);
+        let mldsa65 =
+            PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).map_err(|_| KeelError::Signature)?;
+        Ok(Self { ed25519, mldsa65 })
+    }
+
+    /// Construct a hybrid signing keypair from an Ed25519 key and an `ML-DSA-65` keypair.
+    pub fn from_parts(ed25519: SigningKey, mldsa65: PqdsaKeyPair) -> Result<Self, KeelError> {
+        if mldsa65.algorithm() != &ML_DSA_65_SIGNING {
+            return Err(KeelError::Signature);
+        }
+        Ok(Self { ed25519, mldsa65 })
+    }
+
+    /// Derive the corresponding hybrid verifying key.
+    pub fn verifying_key(&self) -> Result<HybridVerifyingKey, KeelError> {
+        let raw_pq = self.mldsa65.public_key().as_ref();
+        if raw_pq.len() != MLDSA65_PUBKEY_LEN {
+            return Err(KeelError::Signature);
+        }
+        let mut mldsa65 = [0u8; MLDSA65_PUBKEY_LEN];
+        mldsa65.copy_from_slice(raw_pq);
+        Ok(HybridVerifyingKey {
+            ed25519: self.ed25519.verifying_key(),
+            mldsa65,
+        })
+    }
+}
+
+/// Hybrid `Ed25519 + ML-DSA-65` verifying key for policy approvals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridVerifyingKey {
+    ed25519: VerifyingKey,
+    mldsa65: [u8; MLDSA65_PUBKEY_LEN],
+}
+
+impl HybridVerifyingKey {
+    /// Parse a versioned binary key bundle (`KHPK1 || ed25519(32) || mldsa65(1952)`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeelError> {
+        if bytes.len() != HYBRID_PUBKEY_LEN || !bytes.starts_with(HYBRID_PUBKEY_MAGIC) {
+            return Err(KeelError::Signature);
+        }
+        let ed_start = HYBRID_PUBKEY_MAGIC.len();
+        let pq_start = ed_start + ED25519_PUBKEY_LEN;
+        let mut ed_bytes = [0u8; ED25519_PUBKEY_LEN];
+        ed_bytes.copy_from_slice(&bytes[ed_start..pq_start]);
+        let ed25519 = VerifyingKey::from_bytes(&ed_bytes).map_err(|_| KeelError::Signature)?;
+        let mut mldsa65 = [0u8; MLDSA65_PUBKEY_LEN];
+        mldsa65.copy_from_slice(&bytes[pq_start..]);
+        Ok(Self { ed25519, mldsa65 })
+    }
+
+    /// Encode as a versioned binary bundle (`KHPK1 || ed25519(32) || mldsa65(1952)`).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HYBRID_PUBKEY_LEN);
+        out.extend_from_slice(HYBRID_PUBKEY_MAGIC);
+        out.extend_from_slice(self.ed25519.as_bytes());
+        out.extend_from_slice(&self.mldsa65);
+        out
+    }
+
+    /// Encode as lowercase hex matching `Approval.signer`.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.to_bytes())
+    }
+
+    /// Decode a hex-encoded `HybridVerifyingKey`.
+    pub fn from_hex(hex_str: &str) -> Result<Self, KeelError> {
+        let bytes = hex::decode(hex_str.trim()).map_err(|_| KeelError::Signature)?;
+        Self::from_bytes(&bytes)
+    }
+}
+
+/// Verifying key accepted when loading or previewing a signed policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyVerifyingKey {
+    /// Legacy `Ed25519` verifying key.
+    Ed25519(VerifyingKey),
+    /// Hybrid `Ed25519 + ML-DSA-65` verifying key.
+    Hybrid(HybridVerifyingKey),
 }
 
 /// Signature over the canonical policy body.
@@ -229,6 +342,39 @@ impl Policy {
         Ok(())
     }
 
+    /// Sign the canonical document using hybrid `Ed25519 + ML-DSA-65`.
+    pub fn sign_hybrid(&mut self, key: &HybridSigningKey) -> Result<(), KeelError> {
+        let bytes = self.canonical_bytes()?;
+        let hash = sha256_hex(&bytes);
+        let verifying_key = key.verifying_key()?;
+        let mut signed_msg = Vec::with_capacity(HYBRID_DOMAIN_PREFIX.len() + bytes.len());
+        signed_msg.extend_from_slice(HYBRID_DOMAIN_PREFIX);
+        signed_msg.extend_from_slice(&bytes);
+
+        let ed_sig = key.ed25519.sign(&signed_msg);
+        let mut pq_sig = [0u8; MLDSA65_SIG_LEN];
+        let pq_len = key
+            .mldsa65
+            .sign(&signed_msg, &mut pq_sig)
+            .map_err(|_| KeelError::Signature)?;
+        if pq_len != MLDSA65_SIG_LEN {
+            return Err(KeelError::Signature);
+        }
+
+        let mut bundle = Vec::with_capacity(HYBRID_SIG_LEN);
+        bundle.extend_from_slice(HYBRID_SIG_MAGIC);
+        bundle.extend_from_slice(&ed_sig.to_bytes());
+        bundle.extend_from_slice(&pq_sig);
+
+        self.approval = Some(Approval {
+            algorithm: SignatureAlgorithm::Ed25519MlDsa65,
+            hash,
+            signer: verifying_key.to_hex(),
+            signature: hex::encode(bundle),
+        });
+        Ok(())
+    }
+
     /// Check the approval against `key`.
     pub fn verify_approval(&self, key: &VerifyingKey) -> Result<(), KeelError> {
         let Some(approval) = &self.approval else {
@@ -253,7 +399,47 @@ impl Policy {
                 key.verify(&bytes, &signature)
                     .map_err(|_| KeelError::Signature)
             }
+            SignatureAlgorithm::Ed25519MlDsa65 => Err(KeelError::Signature),
         }
+    }
+
+    /// Check a hybrid `Ed25519 + ML-DSA-65` approval against `key`.
+    pub fn verify_hybrid_approval(&self, key: &HybridVerifyingKey) -> Result<(), KeelError> {
+        let Some(approval) = &self.approval else {
+            return Err(KeelError::Signature);
+        };
+        if approval.algorithm != SignatureAlgorithm::Ed25519MlDsa65 {
+            return Err(KeelError::Signature);
+        }
+        let bytes = self.canonical_bytes()?;
+        if approval.hash != sha256_hex(&bytes) {
+            return Err(KeelError::Signature);
+        }
+        if approval.signer != key.to_hex() {
+            return Err(KeelError::Signature);
+        }
+        let decoded = hex::decode(&approval.signature).map_err(|_| KeelError::Signature)?;
+        if decoded.len() != HYBRID_SIG_LEN || !decoded.starts_with(HYBRID_SIG_MAGIC) {
+            return Err(KeelError::Signature);
+        }
+        let ed_start = HYBRID_SIG_MAGIC.len();
+        let pq_start = ed_start + ED25519_SIG_LEN;
+        let mut ed_sig_bytes = [0u8; ED25519_SIG_LEN];
+        ed_sig_bytes.copy_from_slice(&decoded[ed_start..pq_start]);
+        let ed_sig = Signature::from_bytes(&ed_sig_bytes);
+        let pq_sig = &decoded[pq_start..];
+
+        let mut signed_msg = Vec::with_capacity(HYBRID_DOMAIN_PREFIX.len() + bytes.len());
+        signed_msg.extend_from_slice(HYBRID_DOMAIN_PREFIX);
+        signed_msg.extend_from_slice(&bytes);
+
+        key.ed25519
+            .verify(&signed_msg, &ed_sig)
+            .map_err(|_| KeelError::Signature)?;
+        UnparsedPublicKey::new(&ML_DSA_65, &key.mldsa65)
+            .verify(&signed_msg, pq_sig)
+            .map_err(|_| KeelError::Signature)?;
+        Ok(())
     }
 
     /// Find a formula clause.
@@ -428,6 +614,84 @@ mod tests {
         json["approval"]["algorithm"] = serde_json::json!("unknown_algo");
 
         assert!(serde_json::from_value::<Policy>(json).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_sign_and_verify_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let key = HybridSigningKey::generate()?;
+        let verifying = key.verifying_key()?;
+        let mut policy = sample_policy();
+        policy.sign_hybrid(&key)?;
+
+        let Some(approval) = &policy.approval else {
+            return Err("expected hybrid approval".into());
+        };
+        assert_eq!(approval.algorithm, SignatureAlgorithm::Ed25519MlDsa65);
+        let json: serde_json::Value = serde_json::to_value(&policy)?;
+        assert_eq!(json["approval"]["algorithm"], "ed25519_ml_dsa_65");
+
+        let parsed_vk = HybridVerifyingKey::from_hex(&verifying.to_hex())?;
+        policy.verify_hybrid_approval(&parsed_vk)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_tamper_in_either_half_fails_verification() -> Result<(), Box<dyn std::error::Error>> {
+        let key = HybridSigningKey::generate()?;
+        let verifying = key.verifying_key()?;
+        let mut policy = sample_policy();
+        policy.sign_hybrid(&key)?;
+
+        let Some(approval) = policy.approval.as_ref() else {
+            return Err("expected hybrid approval".into());
+        };
+        let original_sig = hex::decode(&approval.signature)?;
+
+        // Corrupt a byte inside the Ed25519 half.
+        let mut bad_ed = original_sig.clone();
+        bad_ed[HYBRID_SIG_MAGIC.len() + 3] ^= 0x01;
+        let mut p_ed = policy.clone();
+        if let Some(a) = p_ed.approval.as_mut() {
+            a.signature = hex::encode(bad_ed);
+        }
+        assert!(p_ed.verify_hybrid_approval(&verifying).is_err());
+
+        // Corrupt a byte inside the ML-DSA-65 half.
+        let mut bad_pq = original_sig;
+        bad_pq[HYBRID_SIG_MAGIC.len() + ED25519_SIG_LEN + 10] ^= 0x01;
+        let mut p_pq = policy;
+        if let Some(a) = p_pq.approval.as_mut() {
+            a.signature = hex::encode(bad_pq);
+        }
+        assert!(p_pq.verify_hybrid_approval(&verifying).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_rejects_ed25519_downgrade_and_malformed_bundles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ed_key = signing_key();
+        let hybrid_key = HybridSigningKey::generate()?;
+        let hybrid_vk = hybrid_key.verifying_key()?;
+
+        let mut legacy = sample_policy();
+        legacy.sign(&ed_key)?;
+        assert!(legacy.verify_hybrid_approval(&hybrid_vk).is_err());
+
+        let mut hybrid = sample_policy();
+        hybrid.sign_hybrid(&hybrid_key)?;
+        assert!(hybrid.verify_approval(&ed_key.verifying_key()).is_err());
+
+        assert!(HybridVerifyingKey::from_bytes(b"short").is_err());
+        let mut bad_bundle = hybrid_vk.to_bytes();
+        bad_bundle[0] = b'X';
+        assert!(HybridVerifyingKey::from_bytes(&bad_bundle).is_err());
+
+        if let Some(a) = hybrid.approval.as_mut() {
+            a.signature = "deadbeef".to_string();
+        }
+        assert!(hybrid.verify_hybrid_approval(&hybrid_vk).is_err());
         Ok(())
     }
 }

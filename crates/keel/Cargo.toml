@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+aws-lc-rs = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 icu_segmenter = { workspace = true }

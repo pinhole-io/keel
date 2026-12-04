@@ -36,8 +36,8 @@ pub use ingest::{RawBody, RawSource};
 pub use keel_protocol::*;
 pub use policy::{
     ActionMode, ActionRule, Approval, ClauseDraft, FieldRule, FormulaRule, FormulaTest,
-    InferenceRule, IntentRule, Limits, Policy, PolicyDraft, PreviewRow, SignatureAlgorithm,
-    ToolRule, compile_policy,
+    HybridSigningKey, HybridVerifyingKey, InferenceRule, IntentRule, Limits, Policy, PolicyDraft,
+    PolicyVerifyingKey, PreviewRow, SignatureAlgorithm, ToolRule, compile_policy,
 };
 pub use quantity::Quantity;
 pub use record::{StoredCase, StoredLedger, StoredSource};
@@ -95,6 +95,47 @@ pub fn open_sqlite_with(
         .build()
 }
 
+/// Open one SQLite store and a hybrid-signed (`Ed25519 + ML-DSA-65`) policy.
+pub fn open_sqlite_hybrid(
+    db: &std::path::Path,
+    policy_bytes: &[u8],
+    verifying_key_hex: &str,
+) -> Result<Keel, KeelError> {
+    let model = std::env::var("KEEL_MODEL").unwrap_or_else(|_| "scripted".to_string());
+    if model != "scripted" {
+        return Err(KeelError::Blocked {
+            code: ReasonCode::Unsupported,
+            detail: "unknown model id".to_string(),
+        });
+    }
+    open_sqlite_with_hybrid(
+        db,
+        policy_bytes,
+        verifying_key_hex,
+        Arc::new(ScriptedDecider::permissive()),
+        Thresholds::scripted(),
+    )
+}
+
+/// Open one SQLite store and a hybrid-signed (`Ed25519 + ML-DSA-65`) policy with a caller-supplied decider.
+pub fn open_sqlite_with_hybrid(
+    db: &std::path::Path,
+    policy_bytes: &[u8],
+    verifying_key_hex: &str,
+    decider: Arc<dyn Decider>,
+    thresholds: Thresholds,
+) -> Result<Keel, KeelError> {
+    let policy: Policy = serde_json::from_slice(policy_bytes).map_err(|_| KeelError::Signature)?;
+    let key = HybridVerifyingKey::from_hex(verifying_key_hex)?;
+    let store = SqliteStore::open(db).map_err(|err| KeelError::Store(err.to_string()))?;
+    Keel::builder()
+        .store(Arc::new(store))
+        .decider(decider)
+        .policy_hybrid(policy, key)
+        .thresholds(thresholds)
+        .build()
+}
+
 impl Keel {
     /// Mark a source invalid and stale every dependent receipt.
     pub async fn invalidate_source(&self, source_id: &str) -> Result<(), KeelError> {
@@ -131,6 +172,20 @@ impl Keel {
         key: &VerifyingKey,
     ) -> Result<Vec<PreviewRow>, KeelError> {
         candidate.verify_approval(key)?;
+        self.preview_verified(candidate).await
+    }
+
+    /// Replay stored drafts against a hybrid-signed (`Ed25519 + ML-DSA-65`) candidate policy.
+    pub async fn preview_hybrid(
+        &self,
+        candidate: &Policy,
+        key: &HybridVerifyingKey,
+    ) -> Result<Vec<PreviewRow>, KeelError> {
+        candidate.verify_hybrid_approval(key)?;
+        self.preview_verified(candidate).await
+    }
+
+    async fn preview_verified(&self, candidate: &Policy) -> Result<Vec<PreviewRow>, KeelError> {
         let cases = self.engine.store.list_cases().await?;
         let mut rows = Vec::new();
         for case in cases {
