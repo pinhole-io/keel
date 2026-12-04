@@ -134,9 +134,26 @@ pub struct Limits {
     pub stricter_retry_n: u32,
 }
 
+/// Signature algorithm used for a policy approval.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureAlgorithm {
+    /// Ed25519 over canonical policy bytes.
+    #[default]
+    Ed25519,
+}
+
+fn default_algorithm() -> SignatureAlgorithm {
+    SignatureAlgorithm::Ed25519
+}
+
 /// Signature over the canonical policy body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
+    /// Signature algorithm version.
+    #[serde(default = "default_algorithm")]
+    pub algorithm: SignatureAlgorithm,
     /// Hex SHA-256 of the unsigned document.
     pub hash: String,
     /// Hex verifying key.
@@ -204,6 +221,7 @@ impl Policy {
         let hash = sha256_hex(&bytes);
         let signature = key.sign(&bytes);
         self.approval = Some(Approval {
+            algorithm: SignatureAlgorithm::Ed25519,
             hash,
             signer: hex::encode(key.verifying_key().to_bytes()),
             signature: hex::encode(signature.to_bytes()),
@@ -223,15 +241,19 @@ impl Policy {
         if approval.signer != hex::encode(key.to_bytes()) {
             return Err(KeelError::Signature);
         }
-        let mut sig_bytes = [0u8; 64];
-        let decoded = hex::decode(&approval.signature).map_err(|_| KeelError::Signature)?;
-        if decoded.len() != 64 {
-            return Err(KeelError::Signature);
+        match approval.algorithm {
+            SignatureAlgorithm::Ed25519 => {
+                let mut sig_bytes = [0u8; 64];
+                let decoded = hex::decode(&approval.signature).map_err(|_| KeelError::Signature)?;
+                if decoded.len() != 64 {
+                    return Err(KeelError::Signature);
+                }
+                sig_bytes.copy_from_slice(&decoded);
+                let signature = Signature::from_bytes(&sig_bytes);
+                key.verify(&bytes, &signature)
+                    .map_err(|_| KeelError::Signature)
+            }
         }
-        sig_bytes.copy_from_slice(&decoded);
-        let signature = Signature::from_bytes(&sig_bytes);
-        key.verify(&bytes, &signature)
-            .map_err(|_| KeelError::Signature)
     }
 
     /// Find a formula clause.
@@ -329,4 +351,83 @@ pub struct PreviewRow {
     pub before: String,
     /// Status under the candidate policy.
     pub after: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_policy() -> Policy {
+        Policy {
+            policy_id: "test-policy".to_string(),
+            intents: BTreeMap::new(),
+            formulas: Vec::new(),
+            inferences: Vec::new(),
+            actions: Vec::new(),
+            fields: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            limits: Limits {
+                retry_n: 2,
+                quarantine_k: 3,
+                circuit_window: 10,
+                circuit_reject_rate: 0.5,
+                lock_timeout_ms: 5000,
+                agent_fail_rate: 0.3,
+                stricter_retry_n: 1,
+            },
+            approval: None,
+        }
+    }
+
+    fn signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    #[test]
+    fn sign_sets_and_serializes_ed25519_algorithm() -> Result<(), Box<dyn std::error::Error>> {
+        let key = signing_key();
+        let mut policy = sample_policy();
+        policy.sign(&key)?;
+        let Some(approval) = &policy.approval else {
+            return Err("expected approval".into());
+        };
+        assert_eq!(approval.algorithm, SignatureAlgorithm::Ed25519);
+        let json: serde_json::Value = serde_json::to_value(&policy)?;
+        assert_eq!(json["approval"]["algorithm"], "ed25519");
+        policy.verify_approval(&key.verifying_key())?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_approval_without_algorithm_defaults_to_ed25519_and_verifies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let key = signing_key();
+        let mut policy = sample_policy();
+        policy.sign(&key)?;
+        let mut json: serde_json::Value = serde_json::to_value(&policy)?;
+        let Some(obj) = json["approval"].as_object_mut() else {
+            return Err("expected approval object".into());
+        };
+        obj.remove("algorithm");
+
+        let deserialized: Policy = serde_json::from_value(json)?;
+        let Some(approval) = &deserialized.approval else {
+            return Err("expected deserialized approval".into());
+        };
+        assert_eq!(approval.algorithm, SignatureAlgorithm::Ed25519);
+        deserialized.verify_approval(&key.verifying_key())?;
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_algorithm_fails_deserialization() -> Result<(), Box<dyn std::error::Error>> {
+        let key = signing_key();
+        let mut policy = sample_policy();
+        policy.sign(&key)?;
+        let mut json: serde_json::Value = serde_json::to_value(&policy)?;
+        json["approval"]["algorithm"] = serde_json::json!("unknown_algo");
+
+        assert!(serde_json::from_value::<Policy>(json).is_err());
+        Ok(())
+    }
 }

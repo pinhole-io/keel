@@ -36,7 +36,8 @@ pub use ingest::{RawBody, RawSource};
 pub use keel_protocol::*;
 pub use policy::{
     ActionMode, ActionRule, Approval, ClauseDraft, FieldRule, FormulaRule, FormulaTest,
-    InferenceRule, IntentRule, Limits, Policy, PolicyDraft, PreviewRow, ToolRule, compile_policy,
+    InferenceRule, IntentRule, Limits, Policy, PolicyDraft, PreviewRow, SignatureAlgorithm,
+    ToolRule, compile_policy,
 };
 pub use quantity::Quantity;
 pub use record::{StoredCase, StoredLedger, StoredSource};
