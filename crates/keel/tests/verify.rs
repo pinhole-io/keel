@@ -101,6 +101,7 @@ fn policy(key: &SigningKey) -> Policy {
             lock_scope: vec!["amount".to_string()],
             min_tier: "verified".to_string(),
             required_clauses: Vec::new(),
+            ..ActionRule::default()
         }],
         fields,
         tools,
@@ -659,6 +660,7 @@ async fn a_verified_child_receipt_grounds_the_lead() {
             parent_agent_id: must(keel::AgentId::new("lead")),
             child_agent_id: must(keel::AgentId::new("child")),
             receipt_id: Some(verification_id),
+            handoff: None,
             notes: Some("see hub.rs:405 and call-1".to_string()),
         })
         .await,

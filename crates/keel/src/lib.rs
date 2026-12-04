@@ -25,9 +25,10 @@ pub use decide::{
     ChoiceAnswer, ChoiceCall, ChoiceOption, DecideError, Decider, ScriptedDecider, Thresholds,
 };
 pub use engine::{
-    Builder, CallDecision, ChildReturn, Clock, EvidenceHit, EvidenceQuery, Executor,
-    FinishDecision, InvariantChecker, Keel, ManualClock, NoRefresh, ProposedCall, RejectingChecker,
-    ReturnDecision, SystemClock, ToolResult, TurnClose, Verifier, VolatileRead,
+    Builder, CallDecision, ChildReturn, Clock, EvidenceHit, EvidenceQuery, ExecutionFailure,
+    ExecutionOutcome, Executor, FinishDecision, InvariantChecker, Keel, ManualClock, NoRefresh,
+    ProposedCall, RejectingChecker, ReturnDecision, SystemClock, ToolResult, TurnClose, Verifier,
+    VolatileRead,
 };
 pub use error::KeelError;
 pub use formula::{FunctionArgs, FunctionLibrary, RegisteredFunction};
@@ -36,11 +37,11 @@ pub use ingest::{RawBody, RawSource};
 pub use keel_protocol::*;
 pub use policy::{
     ActionMode, ActionRule, Approval, ClauseDraft, FieldRule, FormulaRule, FormulaTest,
-    HybridSigningKey, HybridVerifyingKey, InferenceRule, IntentRule, Limits, Policy, PolicyDraft,
-    PolicyVerifyingKey, PreviewRow, SignatureAlgorithm, ToolRule, compile_policy,
+    InferenceRule, IntentRule, Limits, Policy, PolicyDraft, PolicyVerifyingKey, PreviewRow,
+    ToolRule, compile_policy,
 };
 pub use quantity::Quantity;
-pub use record::{StoredCase, StoredLedger, StoredSource};
+pub use record::{ResolvedActionSnapshot, StoredCase, StoredLedger, StoredSource};
 pub use rpc::{serve_stdio, serve_unix};
 pub use store::{MemoryStore, SqliteStore, Store};
 
@@ -247,6 +248,7 @@ fn status_label(status: Status) -> String {
         Status::Verified => "verified".to_string(),
         Status::Rejected => "rejected".to_string(),
         Status::NeedsReview => "needs_review".to_string(),
+        _ => "unknown".to_string(),
     }
 }
 

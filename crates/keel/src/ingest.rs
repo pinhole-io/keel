@@ -314,6 +314,7 @@ pub(crate) fn tier_name(tier: TrustTier) -> String {
         TrustTier::Provisional => "provisional".to_string(),
         TrustTier::Verified => "verified".to_string(),
         TrustTier::Authoritative => "authoritative".to_string(),
+        _ => "provisional".to_string(),
     }
 }
 

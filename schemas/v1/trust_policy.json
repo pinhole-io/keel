@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "accepted_policy_hashes": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "accepted_signers": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "max_receipt_age_ms": {
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_floor_tier": {
+      "enum": [
+        "provisional",
+        "verified",
+        "authoritative"
+      ],
+      "type": "string"
+    },
+    "require_verified": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "min_floor_tier"
+  ],
+  "title": "TrustPolicy",
+  "type": "object"
+}

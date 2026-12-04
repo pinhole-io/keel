@@ -1,6 +1,6 @@
 //! Errors that are safe to log. They carry ids and hashes, not source text.
 
-use keel_protocol::ReasonCode;
+use keel_protocol::{ProtocolError, ReasonCode};
 
 /// Failure of a host call that did not produce a receipt.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +25,36 @@ pub enum KeelError {
         /// Ids and hashes only.
         detail: String,
     },
+}
+
+impl From<ProtocolError> for KeelError {
+    fn from(err: ProtocolError) -> Self {
+        match err {
+            ProtocolError::Signature => Self::Signature,
+            ProtocolError::Expired => Self::Blocked {
+                code: ReasonCode::ApprovalExpired,
+                detail: err.to_string(),
+            },
+            ProtocolError::UntrustedSigner
+            | ProtocolError::UnsupportedVersion
+            | ProtocolError::DomainMismatch
+            | ProtocolError::UnverifiedReceipt
+            | ProtocolError::InsufficientTrustTier
+            | ProtocolError::PolicyMismatch
+            | ProtocolError::ProvenanceMismatch => Self::Blocked {
+                code: ReasonCode::ApprovalInvalid,
+                detail: err.to_string(),
+            },
+            ProtocolError::Canonical(_) => Self::Blocked {
+                code: ReasonCode::InvalidDraft,
+                detail: err.to_string(),
+            },
+            _ => Self::Blocked {
+                code: ReasonCode::Unsupported,
+                detail: err.to_string(),
+            },
+        }
+    }
 }
 
 /// Store failure that does not echo row bodies.

@@ -2,12 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use aws_lc_rs::rand as aws_rand;
-use aws_lc_rs::signature::{
-    KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
-};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use keel_protocol::ReasonCode;
+use keel_protocol::{ED25519_SIG_LEN, ReasonCode, canonical_json_bytes, canonical_sha256_hex};
+pub use keel_protocol::{HybridSigningKey, HybridVerifyingKey, SignatureAlgorithm};
 use serde::{Deserialize, Serialize};
 
 use crate::error::KeelError;
@@ -15,10 +12,11 @@ use crate::hashutil::sha256_hex;
 use crate::quantity::parse_canonical_rational;
 
 /// How an action is gated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionMode {
     /// The action runs only inside a verified draft.
+    #[default]
     DraftOnly,
     /// The action is judged at the before-tool hook.
     PerCall,
@@ -94,18 +92,50 @@ pub struct InferenceRule {
 }
 
 /// An action gate.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRule {
     /// Tool or action type.
     pub tool: String,
     /// When the action may run.
     pub mode: ActionMode,
     /// Parameter names whose values form the lock key.
+    #[serde(default)]
     pub lock_scope: Vec<String>,
     /// `verified` or `authoritative`.
     pub min_tier: String,
     /// Clauses the precondition claims must cite.
+    #[serde(default)]
     pub required_clauses: Vec<String>,
+    /// Parameter name holding the quantity token checked against amount thresholds.
+    #[serde(default)]
+    pub amount_param: Option<String>,
+    /// Maximum canonical rational value allowed without human approval.
+    #[serde(default)]
+    pub auto_limit: Option<String>,
+    /// Maximum canonical rational value allowed with first-tier approver role.
+    #[serde(default)]
+    pub approval_limit: Option<String>,
+    /// Hard canonical rational cap above which the action is always blocked.
+    #[serde(default)]
+    pub hard_limit: Option<String>,
+    /// Role required for approvals above `auto_limit` or when `never_autonomous` is set.
+    #[serde(default)]
+    pub approver_role: Option<String>,
+    /// Role required above `approval_limit` when `hard_limit` is not exceeded.
+    #[serde(default)]
+    pub escalation_role: Option<String>,
+    /// Require human approval for every invocation regardless of amount.
+    #[serde(default)]
+    pub never_autonomous: bool,
+    /// Optional approval challenge TTL override in milliseconds.
+    #[serde(default)]
+    pub approval_ttl_ms: Option<u64>,
+    /// Parameter names that must be supplied by host `PinnedContext`, never by the draft.
+    #[serde(default)]
+    pub pinned_params: Vec<String>,
+    /// Parameter names that must use `ActionParam::Token`, never raw literals.
+    #[serde(default)]
+    pub token_params: Vec<String>,
 }
 
 /// Trust and gate for a tool result.
@@ -138,119 +168,11 @@ pub struct Limits {
     pub stricter_retry_n: u32,
 }
 
-/// Signature algorithm used for a policy approval.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SignatureAlgorithm {
-    /// Ed25519 over canonical policy bytes.
-    #[default]
-    Ed25519,
-    /// Hybrid Ed25519 + ML-DSA-65 over domain-separated canonical policy bytes.
-    #[serde(rename = "ed25519_ml_dsa_65")]
-    Ed25519MlDsa65,
-}
-
 fn default_algorithm() -> SignatureAlgorithm {
     SignatureAlgorithm::Ed25519
 }
 
-const HYBRID_PUBKEY_MAGIC: &[u8; 5] = b"KHPK1";
-const HYBRID_SIG_MAGIC: &[u8; 5] = b"KHSG1";
 const HYBRID_DOMAIN_PREFIX: &[u8] = b"keel-policy-v2:";
-const ED25519_PUBKEY_LEN: usize = 32;
-const MLDSA65_PUBKEY_LEN: usize = 1952;
-const HYBRID_PUBKEY_LEN: usize =
-    HYBRID_PUBKEY_MAGIC.len() + ED25519_PUBKEY_LEN + MLDSA65_PUBKEY_LEN;
-const ED25519_SIG_LEN: usize = 64;
-const MLDSA65_SIG_LEN: usize = 3309;
-const HYBRID_SIG_LEN: usize = HYBRID_SIG_MAGIC.len() + ED25519_SIG_LEN + MLDSA65_SIG_LEN;
-
-/// Hybrid `Ed25519 + ML-DSA-65` signing keypair for policy approvals.
-pub struct HybridSigningKey {
-    ed25519: SigningKey,
-    mldsa65: PqdsaKeyPair,
-}
-
-impl HybridSigningKey {
-    /// Generate a fresh hybrid signing keypair.
-    pub fn generate() -> Result<Self, KeelError> {
-        let mut ed_seed = [0u8; 32];
-        aws_rand::fill(&mut ed_seed).map_err(|_| KeelError::Signature)?;
-        let ed25519 = SigningKey::from_bytes(&ed_seed);
-        let mldsa65 =
-            PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).map_err(|_| KeelError::Signature)?;
-        Ok(Self { ed25519, mldsa65 })
-    }
-
-    /// Construct a hybrid signing keypair from an Ed25519 key and an `ML-DSA-65` keypair.
-    pub fn from_parts(ed25519: SigningKey, mldsa65: PqdsaKeyPair) -> Result<Self, KeelError> {
-        if mldsa65.algorithm() != &ML_DSA_65_SIGNING {
-            return Err(KeelError::Signature);
-        }
-        Ok(Self { ed25519, mldsa65 })
-    }
-
-    /// Derive the corresponding hybrid verifying key.
-    pub fn verifying_key(&self) -> Result<HybridVerifyingKey, KeelError> {
-        let raw_pq = self.mldsa65.public_key().as_ref();
-        if raw_pq.len() != MLDSA65_PUBKEY_LEN {
-            return Err(KeelError::Signature);
-        }
-        let mut mldsa65 = [0u8; MLDSA65_PUBKEY_LEN];
-        mldsa65.copy_from_slice(raw_pq);
-        Ok(HybridVerifyingKey {
-            ed25519: self.ed25519.verifying_key(),
-            mldsa65,
-        })
-    }
-}
-
-/// Hybrid `Ed25519 + ML-DSA-65` verifying key for policy approvals.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HybridVerifyingKey {
-    ed25519: VerifyingKey,
-    mldsa65: [u8; MLDSA65_PUBKEY_LEN],
-}
-
-impl HybridVerifyingKey {
-    /// Parse a versioned binary key bundle (`KHPK1 || ed25519(32) || mldsa65(1952)`).
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeelError> {
-        if bytes.len() != HYBRID_PUBKEY_LEN || !bytes.starts_with(HYBRID_PUBKEY_MAGIC) {
-            return Err(KeelError::Signature);
-        }
-        let ed_start = HYBRID_PUBKEY_MAGIC.len();
-        let pq_start = ed_start + ED25519_PUBKEY_LEN;
-        let mut ed_bytes = [0u8; ED25519_PUBKEY_LEN];
-        ed_bytes.copy_from_slice(&bytes[ed_start..pq_start]);
-        let ed25519 = VerifyingKey::from_bytes(&ed_bytes).map_err(|_| KeelError::Signature)?;
-        let mut mldsa65 = [0u8; MLDSA65_PUBKEY_LEN];
-        mldsa65.copy_from_slice(&bytes[pq_start..]);
-        Ok(Self { ed25519, mldsa65 })
-    }
-
-    /// Encode as a versioned binary bundle (`KHPK1 || ed25519(32) || mldsa65(1952)`).
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HYBRID_PUBKEY_LEN);
-        out.extend_from_slice(HYBRID_PUBKEY_MAGIC);
-        out.extend_from_slice(self.ed25519.as_bytes());
-        out.extend_from_slice(&self.mldsa65);
-        out
-    }
-
-    /// Encode as lowercase hex matching `Approval.signer`.
-    #[must_use]
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.to_bytes())
-    }
-
-    /// Decode a hex-encoded `HybridVerifyingKey`.
-    pub fn from_hex(hex_str: &str) -> Result<Self, KeelError> {
-        let bytes = hex::decode(hex_str.trim()).map_err(|_| KeelError::Signature)?;
-        Self::from_bytes(&bytes)
-    }
-}
 
 /// Verifying key accepted when loading or previewing a signed policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,7 +180,7 @@ pub enum PolicyVerifyingKey {
     /// Legacy `Ed25519` verifying key.
     Ed25519(VerifyingKey),
     /// Hybrid `Ed25519 + ML-DSA-65` verifying key.
-    Hybrid(HybridVerifyingKey),
+    Hybrid(Box<HybridVerifyingKey>),
 }
 
 /// Signature over the canonical policy body.
@@ -321,11 +243,18 @@ pub struct PolicyDraft {
 }
 
 impl Policy {
-    /// Bytes that the signature covers. The approval field is not included.
+    /// Canonical RFC 8785 JSON bytes that the signature covers. The approval field is not included.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, KeelError> {
         let mut copy = self.clone();
         copy.approval = None;
-        serde_json::to_vec(&copy).map_err(|err| KeelError::Store(err.to_string()))
+        canonical_json_bytes(&copy).map_err(|err| KeelError::Store(err.to_string()))
+    }
+
+    /// Canonical SHA-256 hex digest of the unsigned policy document.
+    pub fn policy_hash(&self) -> Result<String, KeelError> {
+        let mut copy = self.clone();
+        copy.approval = None;
+        canonical_sha256_hex(&copy).map_err(|err| KeelError::Store(err.to_string()))
     }
 
     /// Sign the canonical document.
@@ -351,20 +280,7 @@ impl Policy {
         signed_msg.extend_from_slice(HYBRID_DOMAIN_PREFIX);
         signed_msg.extend_from_slice(&bytes);
 
-        let ed_sig = key.ed25519.sign(&signed_msg);
-        let mut pq_sig = [0u8; MLDSA65_SIG_LEN];
-        let pq_len = key
-            .mldsa65
-            .sign(&signed_msg, &mut pq_sig)
-            .map_err(|_| KeelError::Signature)?;
-        if pq_len != MLDSA65_SIG_LEN {
-            return Err(KeelError::Signature);
-        }
-
-        let mut bundle = Vec::with_capacity(HYBRID_SIG_LEN);
-        bundle.extend_from_slice(HYBRID_SIG_MAGIC);
-        bundle.extend_from_slice(&ed_sig.to_bytes());
-        bundle.extend_from_slice(&pq_sig);
+        let bundle = key.sign_domain_bytes(&signed_msg)?;
 
         self.approval = Some(Approval {
             algorithm: SignatureAlgorithm::Ed25519MlDsa65,
@@ -389,9 +305,9 @@ impl Policy {
         }
         match approval.algorithm {
             SignatureAlgorithm::Ed25519 => {
-                let mut sig_bytes = [0u8; 64];
+                let mut sig_bytes = [0u8; ED25519_SIG_LEN];
                 let decoded = hex::decode(&approval.signature).map_err(|_| KeelError::Signature)?;
-                if decoded.len() != 64 {
+                if decoded.len() != ED25519_SIG_LEN {
                     return Err(KeelError::Signature);
                 }
                 sig_bytes.copy_from_slice(&decoded);
@@ -400,6 +316,7 @@ impl Policy {
                     .map_err(|_| KeelError::Signature)
             }
             SignatureAlgorithm::Ed25519MlDsa65 => Err(KeelError::Signature),
+            _ => Err(KeelError::Signature),
         }
     }
 
@@ -419,26 +336,11 @@ impl Policy {
             return Err(KeelError::Signature);
         }
         let decoded = hex::decode(&approval.signature).map_err(|_| KeelError::Signature)?;
-        if decoded.len() != HYBRID_SIG_LEN || !decoded.starts_with(HYBRID_SIG_MAGIC) {
-            return Err(KeelError::Signature);
-        }
-        let ed_start = HYBRID_SIG_MAGIC.len();
-        let pq_start = ed_start + ED25519_SIG_LEN;
-        let mut ed_sig_bytes = [0u8; ED25519_SIG_LEN];
-        ed_sig_bytes.copy_from_slice(&decoded[ed_start..pq_start]);
-        let ed_sig = Signature::from_bytes(&ed_sig_bytes);
-        let pq_sig = &decoded[pq_start..];
-
         let mut signed_msg = Vec::with_capacity(HYBRID_DOMAIN_PREFIX.len() + bytes.len());
         signed_msg.extend_from_slice(HYBRID_DOMAIN_PREFIX);
         signed_msg.extend_from_slice(&bytes);
 
-        key.ed25519
-            .verify(&signed_msg, &ed_sig)
-            .map_err(|_| KeelError::Signature)?;
-        UnparsedPublicKey::new(&ML_DSA_65, &key.mldsa65)
-            .verify(&signed_msg, pq_sig)
-            .map_err(|_| KeelError::Signature)?;
+        key.verify_domain_bytes(&signed_msg, &decoded)?;
         Ok(())
     }
 
@@ -510,6 +412,7 @@ pub fn compile_policy(draft: &PolicyDraft) -> Result<Policy, (ReasonCode, String
             "action" => {
                 let rule: ActionRule = serde_json::from_value(body.clone())
                     .map_err(|_| (ReasonCode::VagueClause, clause.id.clone()))?;
+                validate_action_rule(&rule, &clause.id)?;
                 policy.actions.push(rule);
             }
             "field" => {
@@ -528,6 +431,37 @@ pub fn compile_policy(draft: &PolicyDraft) -> Result<Policy, (ReasonCode, String
     Ok(policy)
 }
 
+fn validate_action_rule(rule: &ActionRule, clause_id: &str) -> Result<(), (ReasonCode, String)> {
+    let parse_opt =
+        |raw: Option<&String>| -> Result<Option<num_rational::BigRational>, (ReasonCode, String)> {
+            match raw {
+                Some(text) => parse_canonical_rational(text)
+                    .map(Some)
+                    .ok_or_else(|| (ReasonCode::VagueClause, clause_id.to_string())),
+                None => Ok(None),
+            }
+        };
+    let auto = parse_opt(rule.auto_limit.as_ref())?;
+    let approval = parse_opt(rule.approval_limit.as_ref())?;
+    let hard = parse_opt(rule.hard_limit.as_ref())?;
+    if let (Some(a), Some(b)) = (&auto, &approval)
+        && a > b
+    {
+        return Err((ReasonCode::VagueClause, clause_id.to_string()));
+    }
+    if let (Some(b), Some(c)) = (&approval, &hard)
+        && b > c
+    {
+        return Err((ReasonCode::VagueClause, clause_id.to_string()));
+    }
+    if let (Some(a), Some(c)) = (&auto, &hard)
+        && a > c
+    {
+        return Err((ReasonCode::VagueClause, clause_id.to_string()));
+    }
+    Ok(())
+}
+
 /// A change preview row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewRow {
@@ -541,6 +475,8 @@ pub struct PreviewRow {
 
 #[cfg(test)]
 mod tests {
+    use keel_protocol::HYBRID_SIG_MAGIC;
+
     use super::*;
 
     fn sample_policy() -> Policy {

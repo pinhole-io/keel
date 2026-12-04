@@ -229,14 +229,13 @@ fn parse_english_words(text: &str) -> Option<BigInt> {
                 current = BigInt::one();
             }
             current *= 100;
-        } else if let Some(scale) = scale_of(word) {
+        } else {
+            let scale = scale_of(word)?;
             if current.is_zero() {
                 current = BigInt::one();
             }
             total += current * scale;
             current = BigInt::zero();
-        } else {
-            return None;
         }
     }
     total += current;

@@ -126,7 +126,10 @@ async fn run() -> Result<(), String> {
         expressions,
         actions: vec![ActionRequest {
             type_name: "refund".to_string(),
-            params: BTreeMap::from([("amount".to_string(), "x:refund".to_string())]),
+            params: BTreeMap::from([(
+                "amount".to_string(),
+                keel::ActionParam::Token(id(keel::TokenId::new("x:refund"))?),
+            )]),
             idempotency_key: "refund-1".to_string(),
             preconditions: vec![id(keel::ClaimId::new("c_cap"))?],
         }],
@@ -208,6 +211,7 @@ fn label(status: Status) -> &'static str {
         Status::Verified => "verified",
         Status::Rejected => "rejected",
         Status::NeedsReview => "needs_review",
+        _ => "unknown",
     }
 }
 
@@ -259,6 +263,7 @@ fn policy(key: &SigningKey) -> Result<Policy, String> {
             lock_scope: vec!["amount".to_string()],
             min_tier: "verified".to_string(),
             required_clauses: vec!["clause_cap".to_string()],
+            ..ActionRule::default()
         }],
         fields,
         tools,

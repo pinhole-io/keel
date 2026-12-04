@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "action_hash": {
+      "type": "string"
+    },
+    "draft_hash": {
+      "type": "string"
+    },
+    "escalation_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^\\S+$",
+      "type": "string"
+    },
+    "expires_at_ms": {
+      "type": "integer"
+    },
+    "policy_hash": {
+      "type": "string"
+    },
+    "required_roles": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "escalation_id",
+    "action_hash",
+    "draft_hash",
+    "policy_hash",
+    "required_roles",
+    "expires_at_ms"
+  ],
+  "title": "ApprovalChallenge",
+  "type": "object"
+}

@@ -637,7 +637,12 @@ dependencies = [
 name = "keel-protocol"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "ed25519-dalek",
+ "hex",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
 ]
 

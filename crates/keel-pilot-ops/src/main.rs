@@ -101,6 +101,7 @@ fn call(draft_id: &str, token: &str) -> Result<ProposedCall, String> {
         arguments: serde_json::json!({}),
         session_id: id(keel::SessionId::new("sess"))?,
         agent_id: id(keel::AgentId::new("ops"))?,
+        pinned: keel::PinnedContext::default(),
         draft: Some(Draft {
             draft_id: id(keel::DraftId::new(draft_id))?,
             agent_id: id(keel::AgentId::new("ops"))?,
@@ -118,7 +119,10 @@ fn call(draft_id: &str, token: &str) -> Result<ProposedCall, String> {
             expressions: BTreeMap::new(),
             actions: vec![ActionRequest {
                 type_name: "deploy".to_string(),
-                params: BTreeMap::from([("generation".to_string(), token.to_string())]),
+                params: BTreeMap::from([(
+                    "generation".to_string(),
+                    keel::ActionParam::Token(id(keel::TokenId::new(token))?),
+                )]),
                 idempotency_key: "deploy-1".to_string(),
                 preconditions: vec![id(keel::ClaimId::new("c1"))?],
             }],
@@ -177,6 +181,7 @@ fn policy(key: &SigningKey) -> Result<Policy, String> {
             lock_scope: vec!["generation".to_string()],
             min_tier: "verified".to_string(),
             required_clauses: Vec::new(),
+            ..ActionRule::default()
         }],
         fields,
         tools,

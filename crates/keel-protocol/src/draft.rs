@@ -4,9 +4,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, ClaimId, DraftId, FieldId, IntentId, PolicyRef, SessionId, SourceId};
+use crate::{
+    AgentId, ClaimId, DraftId, FieldId, IntentId, PolicyRef, SessionId, SourceId, TokenId,
+};
 
 /// What kind of claim this is. The kind selects the lane.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimKind {
@@ -56,14 +59,67 @@ pub struct Expression {
     pub field: FieldId,
 }
 
+/// Typed action parameter value authored inside an agent draft.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ActionParam {
+    /// Reference to a sourced (`n:…`) or computed (`x:…`) quantity token.
+    Token(TokenId),
+    /// Non-quantity string literal.
+    Literal(String),
+}
+
+impl ActionParam {
+    /// Borrow the underlying token id or literal string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Token(token) => token.as_str(),
+            Self::Literal(value) => value.as_str(),
+        }
+    }
+
+    /// Borrow the token id when this parameter is a [`ActionParam::Token`].
+    pub fn as_token(&self) -> Option<&TokenId> {
+        match self {
+            Self::Token(token) => Some(token),
+            Self::Literal(_) => None,
+        }
+    }
+}
+
+/// Host-supplied action parameters pinned outside the model's draft.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedContext {
+    /// Per-action pinned parameter values keyed by `idempotency_key`.
+    #[serde(default)]
+    pub by_action: BTreeMap<String, BTreeMap<String, String>>,
+    /// Shared pinned parameter values applied to every action in the submission.
+    #[serde(default)]
+    pub shared: BTreeMap<String, String>,
+}
+
+impl PinnedContext {
+    /// Collect all host-pinned parameters applicable to `idempotency_key`.
+    pub fn params_for(&self, idempotency_key: &str) -> BTreeMap<String, String> {
+        let mut merged = self.shared.clone();
+        if let Some(specific) = self.by_action.get(idempotency_key) {
+            for (key, value) in specific {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        merged
+    }
+}
+
 /// An action requested inside a draft.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
     /// Action type. Policy keys gates by this name.
     #[serde(rename = "type")]
     pub type_name: String,
-    /// Parameter values. Quantities are tokens, not digits.
-    pub params: BTreeMap<String, String>,
+    /// Typed parameter values. Quantities must use [`ActionParam::Token`].
+    pub params: BTreeMap<String, ActionParam>,
     /// Key that stops a second execution.
     pub idempotency_key: String,
     /// Claims that must be grounded before the action runs.

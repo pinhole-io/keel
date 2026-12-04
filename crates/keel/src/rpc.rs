@@ -4,8 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use keel_protocol::{ReasonCode, VerificationId};
-use serde::Serialize;
+use keel_protocol::{
+    ApprovalAttestation, ExecutionReport, HandoffEnvelope, PinnedContext, ReasonCode, Receipt,
+    SignedEnvelope, VerificationId,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -150,15 +153,46 @@ async fn dispatch(keel: &Keel, method: &str, params: Value) -> Result<Value, Kee
     }
 }
 
+#[derive(Deserialize)]
+struct DraftWithContextParams {
+    draft: keel_protocol::Draft,
+    #[serde(default)]
+    pinned: PinnedContext,
+}
+
 async fn apply(keel: &Keel, method: &str, params: Value) -> Result<Value, KeelError> {
     match method {
         "register_source" => to_json(keel.register_source(decode(&params)?).await?),
         "submit_draft" => to_json(keel.submit_draft(decode(&params)?).await?),
+        "submit_draft_with_context" => {
+            let input: DraftWithContextParams = decode(&params)?;
+            to_json(
+                keel.submit_draft_with_context(input.draft, input.pinned)
+                    .await?,
+            )
+        }
         "get_receipt" => {
             let id = params.get("id").and_then(Value::as_str).unwrap_or("");
             let id = VerificationId::new(id).map_err(|_| blocked("verification id"))?;
             to_json(keel.get_receipt(&id).await?)
         }
+        "get_signed_receipt" => {
+            let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+            let id = VerificationId::new(id).map_err(|_| blocked("verification id"))?;
+            to_json(keel.get_signed_receipt(&id).await?)
+        }
+        "submit_approval" => to_json(
+            keel.submit_approval(decode::<SignedEnvelope<ApprovalAttestation>>(&params)?)
+                .await?,
+        ),
+        "reconcile_action" => to_json(
+            keel.reconcile_action(decode::<ExecutionReport>(&params)?)
+                .await?,
+        ),
+        "admit_envelope" => to_json(
+            keel.admit_envelope(decode::<SignedEnvelope<HandoffEnvelope>>(&params)?)
+                .await?,
+        ),
         "find_evidence" => to_json(
             keel.find_evidence(&decode::<EvidenceQuery>(&params)?)
                 .await?,
@@ -175,7 +209,12 @@ fn tool_list() -> Value {
     let names = [
         "register_source",
         "submit_draft",
+        "submit_draft_with_context",
         "get_receipt",
+        "get_signed_receipt",
+        "submit_approval",
+        "reconcile_action",
+        "admit_envelope",
         "find_evidence",
         "after_tool",
         "before_tool",
@@ -265,6 +304,20 @@ impl Verifier for RemoteVerifier {
         decode(&value)
     }
 
+    async fn submit_draft_with_context(
+        &self,
+        draft: keel_protocol::Draft,
+        pinned: PinnedContext,
+    ) -> Result<keel_protocol::Receipt, KeelError> {
+        let value = self
+            .call(
+                "submit_draft_with_context",
+                &json!({ "draft": draft, "pinned": pinned }),
+            )
+            .await?;
+        decode(&value)
+    }
+
     async fn get_receipt(
         &self,
         id: &VerificationId,
@@ -272,6 +325,37 @@ impl Verifier for RemoteVerifier {
         let value = self
             .call("get_receipt", &json!({ "id": id.as_str() }))
             .await?;
+        decode(&value)
+    }
+
+    async fn get_signed_receipt(
+        &self,
+        id: &VerificationId,
+    ) -> Result<Option<SignedEnvelope<Receipt>>, KeelError> {
+        let value = self
+            .call("get_signed_receipt", &json!({ "id": id.as_str() }))
+            .await?;
+        decode(&value)
+    }
+
+    async fn submit_approval(
+        &self,
+        attestation: SignedEnvelope<ApprovalAttestation>,
+    ) -> Result<Receipt, KeelError> {
+        let value = self.call("submit_approval", &attestation).await?;
+        decode(&value)
+    }
+
+    async fn reconcile_action(&self, report: ExecutionReport) -> Result<Receipt, KeelError> {
+        let value = self.call("reconcile_action", &report).await?;
+        decode(&value)
+    }
+
+    async fn admit_envelope(
+        &self,
+        envelope: SignedEnvelope<HandoffEnvelope>,
+    ) -> Result<StoredSource, KeelError> {
+        let value = self.call("admit_envelope", &envelope).await?;
         decode(&value)
     }
 

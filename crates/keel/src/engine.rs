@@ -6,17 +6,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use keel_protocol::{
-    AgentId, Bounds, Draft, Feedback, ReasonCode, Receipt, SessionId, SourceId, VerificationId,
+    ApprovalAttestation, Bounds, Draft, EnvelopeSigningKey, EnvelopeVerifyingKey, ExecutionReport,
+    HandoffEnvelope, PinnedContext, ReasonCode, Receipt, SignedEnvelope, TrustPolicy,
+    VerificationId,
 };
-use serde::{Deserialize, Serialize};
+
+pub use keel_protocol::{
+    CallDecision, ChildReturn, EvidenceHit, EvidenceQuery, FinishDecision, ProposedCall,
+    ReturnDecision, ToolResult, TurnClose,
+};
 
 use crate::decide::{Decider, Thresholds};
 use crate::error::KeelError;
 use crate::formula::FunctionLibrary;
 use crate::ingest::RawSource;
-use crate::policy::{HybridVerifyingKey, Policy, PolicyVerifyingKey};
+use crate::policy::{HybridSigningKey, HybridVerifyingKey, Policy, PolicyVerifyingKey};
 use crate::quantity::Quantity;
 use crate::store::Store;
 
@@ -62,6 +68,26 @@ impl InvariantChecker for RejectingChecker {
     }
 }
 
+/// Outcome returned by [`Executor::execute_checked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionOutcome {
+    /// Safe result note or identifier.
+    pub note: String,
+    /// Optional downstream provider request id.
+    pub downstream_request_id: Option<String>,
+}
+
+/// Failure modes for [`Executor::execute_checked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionFailure {
+    /// Downstream confirmed the action did not run or failed cleanly.
+    Failed(String),
+    /// Transport timed out or disconnected; whether the side effect ran is unknown.
+    Unknown(String),
+    /// Downstream completed only part of a composite operation.
+    Partial(String),
+}
+
 /// Side effect for an authorized action.
 #[async_trait]
 pub trait Executor: Send + Sync {
@@ -71,6 +97,21 @@ pub trait Executor: Send + Sync {
         action: &str,
         params: &BTreeMap<String, String>,
     ) -> Result<String, String>;
+
+    /// Run the action and distinguish clean failures from `Unknown` or `Partial` timeouts.
+    async fn execute_checked(
+        &self,
+        action: &str,
+        params: &BTreeMap<String, String>,
+    ) -> Result<ExecutionOutcome, ExecutionFailure> {
+        self.execute(action, params)
+            .await
+            .map(|note| ExecutionOutcome {
+                note,
+                downstream_request_id: None,
+            })
+            .map_err(ExecutionFailure::Failed)
+    }
 }
 
 /// Re-read a volatile field. `None` means the live value is unavailable.
@@ -104,6 +145,12 @@ pub(crate) struct Engine {
     pub(crate) golden_dir: Option<PathBuf>,
     pub(crate) seq: AtomicU64,
     pub(crate) refresh: Arc<dyn VolatileRead>,
+    pub(crate) receipt_signer: Option<Arc<EnvelopeSigningKey>>,
+    pub(crate) receipt_key_id: Option<String>,
+    pub(crate) receipt_ttl_ms: Option<u64>,
+    pub(crate) approval_verifiers: Vec<EnvelopeVerifyingKey>,
+    pub(crate) approval_ttl_ms: u64,
+    pub(crate) trust_policy: TrustPolicy,
 }
 
 /// The verification SDK.
@@ -127,6 +174,12 @@ pub struct Builder {
     thresholds: Thresholds,
     golden_dir: Option<PathBuf>,
     refresh: Arc<dyn VolatileRead>,
+    receipt_signer: Option<Arc<EnvelopeSigningKey>>,
+    receipt_key_id: Option<String>,
+    receipt_ttl_ms: Option<u64>,
+    approval_verifiers: Vec<EnvelopeVerifyingKey>,
+    approval_ttl_ms: u64,
+    trust_policy: TrustPolicy,
 }
 
 impl Builder {
@@ -146,6 +199,12 @@ impl Builder {
             thresholds: Thresholds::scripted(),
             golden_dir: None,
             refresh: Arc::new(NoRefresh),
+            receipt_signer: None,
+            receipt_key_id: None,
+            receipt_ttl_ms: None,
+            approval_verifiers: Vec::new(),
+            approval_ttl_ms: 900_000,
+            trust_policy: TrustPolicy::default(),
         }
     }
 
@@ -177,7 +236,7 @@ impl Builder {
     /// Approved policy and the hybrid `Ed25519 + ML-DSA-65` key that must verify it.
     pub fn policy_hybrid(mut self, policy: Policy, key: HybridVerifyingKey) -> Self {
         self.policy = Some(policy);
-        self.key = Some(PolicyVerifyingKey::Hybrid(key));
+        self.key = Some(PolicyVerifyingKey::Hybrid(Box::new(key)));
         self
     }
 
@@ -240,6 +299,57 @@ impl Builder {
         self
     }
 
+    /// Signing key used to emit signed receipts and handoff envelopes.
+    pub fn receipt_signer(mut self, key: EnvelopeSigningKey, key_id: Option<String>) -> Self {
+        self.receipt_signer = Some(Arc::new(key));
+        self.receipt_key_id = key_id;
+        self
+    }
+
+    /// Convenience helper for an Ed25519 receipt signing key.
+    pub fn receipt_ed25519_key(self, key: SigningKey, key_id: Option<String>) -> Self {
+        self.receipt_signer(EnvelopeSigningKey::Ed25519(key), key_id)
+    }
+
+    /// Convenience helper for a hybrid `Ed25519 + ML-DSA-65` receipt signing key.
+    pub fn receipt_hybrid_key(self, key: HybridSigningKey, key_id: Option<String>) -> Self {
+        self.receipt_signer(EnvelopeSigningKey::Hybrid(key), key_id)
+    }
+
+    /// Add an `Ed25519 + ML-DSA-65` hybrid verifying key accepted for signed approvals.
+    pub fn approval_hybrid_key(self, key: HybridVerifyingKey) -> Self {
+        self.approval_verifier(EnvelopeVerifyingKey::Hybrid(Box::new(key)))
+    }
+
+    /// Optional time-to-live in milliseconds placed on emitted receipts.
+    pub fn receipt_ttl_ms(mut self, ttl_ms: Option<u64>) -> Self {
+        self.receipt_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Add a verifying key accepted for signed human approval attestations.
+    pub fn approval_verifier(mut self, key: EnvelopeVerifyingKey) -> Self {
+        self.approval_verifiers.push(key);
+        self
+    }
+
+    /// Add an Ed25519 verifying key accepted for signed human approval attestations.
+    pub fn approval_ed25519_key(self, key: VerifyingKey) -> Self {
+        self.approval_verifier(EnvelopeVerifyingKey::Ed25519(key))
+    }
+
+    /// Default TTL in milliseconds for approval challenges when not overridden by `ActionRule`.
+    pub fn approval_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.approval_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Consumer trust policy used when admitting external [`HandoffEnvelope`] proofs.
+    pub fn trust_policy(mut self, trust_policy: TrustPolicy) -> Self {
+        self.trust_policy = trust_policy;
+        self
+    }
+
     /// Build the engine. The policy must verify.
     pub fn build(self) -> Result<Keel, KeelError> {
         let store = self.store.ok_or_else(|| KeelError::Blocked {
@@ -280,6 +390,12 @@ impl Builder {
                 golden_dir: self.golden_dir,
                 seq: AtomicU64::new(1),
                 refresh: self.refresh,
+                receipt_signer: self.receipt_signer,
+                receipt_key_id: self.receipt_key_id,
+                receipt_ttl_ms: self.receipt_ttl_ms,
+                approval_verifiers: self.approval_verifiers,
+                approval_ttl_ms: self.approval_ttl_ms,
+                trust_policy: self.trust_policy,
             }),
         })
     }
@@ -298,133 +414,6 @@ impl Keel {
     }
 }
 
-/// A tool result to register.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolResult {
-    /// Tool name.
-    pub tool: String,
-    /// Whether the tool succeeded.
-    pub ok: bool,
-    /// Result body.
-    pub body: serde_json::Value,
-    /// Session.
-    pub session_id: SessionId,
-    /// Agent.
-    pub agent_id: AgentId,
-}
-
-/// A proposed tool call.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ProposedCall {
-    /// Tool name.
-    pub tool: String,
-    /// Arguments.
-    pub arguments: serde_json::Value,
-    /// Session.
-    pub session_id: SessionId,
-    /// Agent.
-    pub agent_id: AgentId,
-    /// Draft for a per-call gated tool.
-    pub draft: Option<Draft>,
-}
-
-/// Before-tool result.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CallDecision {
-    /// Whether the tool may run.
-    pub allowed: bool,
-    /// Reason when blocked.
-    pub reason: Option<Feedback>,
-    /// Receipt when the call was verified on its own.
-    pub receipt: Option<Receipt>,
-}
-
-/// A turn that wants to finish.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TurnClose {
-    /// Session.
-    pub session_id: SessionId,
-    /// Agent.
-    pub agent_id: AgentId,
-    /// User-facing text.
-    pub assistant_text: String,
-    /// Tool sources registered for this conversation.
-    #[serde(default)]
-    pub inputs: Vec<SourceId>,
-}
-
-/// Finish decision.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FinishDecision {
-    /// Whether the turn may commit.
-    pub allowed: bool,
-    /// First failure, when the reply is not verified.
-    #[serde(default)]
-    pub reason: Option<Feedback>,
-    /// Verified plain text. Present only when `allowed` is true.
-    #[serde(default)]
-    pub rendered_text: Option<String>,
-    /// One note per failed sentence.
-    #[serde(default)]
-    pub feedback: Vec<Feedback>,
-    /// Receipt id when the reply is verified.
-    #[serde(default)]
-    pub verification_id: Option<VerificationId>,
-}
-
-/// A subagent handing work back.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChildReturn {
-    /// Session.
-    pub session_id: SessionId,
-    /// Parent.
-    pub parent_agent_id: AgentId,
-    /// Child.
-    pub child_agent_id: AgentId,
-    /// Verified receipt, when the child has one.
-    pub receipt_id: Option<VerificationId>,
-    /// Provisional notes. They are not citable.
-    pub notes: Option<String>,
-}
-
-/// Subagent return decision.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ReturnDecision {
-    /// Whether the parent may see the result.
-    pub allowed: bool,
-    /// Reason when blocked.
-    pub reason: Option<Feedback>,
-    /// Source id of registered notes.
-    pub notes_source: Option<SourceId>,
-    /// Citable receipt source when the child reply is verified.
-    #[serde(default)]
-    pub receipt_source: Option<SourceId>,
-}
-
-/// Evidence lookup hit.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvidenceHit {
-    /// Source.
-    pub source_id: SourceId,
-    /// Span start.
-    pub start: usize,
-    /// Span end.
-    pub end: usize,
-    /// Quote.
-    pub quote: String,
-    /// Overlap score.
-    pub score: u32,
-}
-
-/// Query for [`Keel::find_evidence`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EvidenceQuery {
-    /// Topic text.
-    pub text: String,
-    /// Maximum hits.
-    pub limit: usize,
-}
-
 /// The host surface. MCP serves these methods and does not add checks.
 #[async_trait]
 pub trait Verifier: Send + Sync {
@@ -435,8 +424,31 @@ pub trait Verifier: Send + Sync {
     ) -> Result<crate::record::StoredSource, KeelError>;
     /// Judge a draft.
     async fn submit_draft(&self, draft: Draft) -> Result<Receipt, KeelError>;
+    /// Judge a draft alongside host-pinned action parameters.
+    async fn submit_draft_with_context(
+        &self,
+        draft: Draft,
+        pinned: PinnedContext,
+    ) -> Result<Receipt, KeelError>;
     /// Fetch a receipt.
     async fn get_receipt(&self, id: &VerificationId) -> Result<Option<Receipt>, KeelError>;
+    /// Fetch a signed receipt envelope when a receipt signing key was configured.
+    async fn get_signed_receipt(
+        &self,
+        id: &VerificationId,
+    ) -> Result<Option<SignedEnvelope<Receipt>>, KeelError>;
+    /// Submit a signed human approval attestation to resume or deny a challenged action.
+    async fn submit_approval(
+        &self,
+        attestation: SignedEnvelope<ApprovalAttestation>,
+    ) -> Result<Receipt, KeelError>;
+    /// Reconcile an `Unknown` or `Partial` action execution with an external outcome report.
+    async fn reconcile_action(&self, report: ExecutionReport) -> Result<Receipt, KeelError>;
+    /// Verify a portable handoff envelope offline and admit it as a citable source.
+    async fn admit_envelope(
+        &self,
+        envelope: SignedEnvelope<HandoffEnvelope>,
+    ) -> Result<crate::record::StoredSource, KeelError>;
     /// Search citable evidence.
     async fn find_evidence(&self, query: &EvidenceQuery) -> Result<Vec<EvidenceHit>, KeelError>;
     /// Hash a tool result and register it.

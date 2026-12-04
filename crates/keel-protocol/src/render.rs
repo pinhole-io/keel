@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ClaimId, SourceId, Span};
 
 /// One piece of verified output.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RenderRun {

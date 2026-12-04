@@ -1,8 +1,10 @@
 //! Stored records. SQLite and the memory store share these shapes.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use keel_protocol::{Draft, Receipt};
+use keel_protocol::{Draft, PinnedContext, Receipt, SignedEnvelope};
 
 /// One extracted number kept on a source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +66,19 @@ pub struct StoredSource {
     pub origins: Vec<String>,
 }
 
+/// Resolved action parameters and canonical hash captured when a draft is judged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedActionSnapshot {
+    /// Action type name.
+    pub type_name: String,
+    /// Merged draft and host-pinned parameter map passed to the executor.
+    pub params: BTreeMap<String, String>,
+    /// Canonical SHA-256 hash of the action bound to any approval challenge.
+    pub action_hash: String,
+    /// Idempotency key for this action.
+    pub idempotency_key: String,
+}
+
 /// A stored draft, receipt, and decider transcript.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredCase {
@@ -85,6 +100,15 @@ pub struct StoredCase {
     pub draft: Draft,
     /// The receipt.
     pub receipt: Receipt,
+    /// Signed receipt envelope when a receipt signing key is configured.
+    #[serde(default)]
+    pub signed_receipt: Option<SignedEnvelope<Receipt>>,
+    /// Host-pinned parameters supplied alongside the draft.
+    #[serde(default)]
+    pub pinned: PinnedContext,
+    /// Resolved action snapshots keyed by `idempotency_key`.
+    #[serde(default)]
+    pub resolved_actions: BTreeMap<String, ResolvedActionSnapshot>,
     /// Policy id used.
     pub policy_id: String,
     /// Marked for reevaluation.
@@ -115,10 +139,16 @@ pub struct StoredLedger {
 pub struct IdemRecord {
     /// Key.
     pub key: String,
-    /// `started`, `executed`, or `failed`.
+    /// `started`, `executed`, `failed`, `unknown`, or `partial`.
     pub state: String,
     /// Receipt id when one exists.
     pub verification_id: String,
     /// Safe result note.
     pub note: String,
+    /// Downstream provider request id when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstream_request_id: Option<String>,
+    /// Reconciliation timestamp in Unix milliseconds when reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_at_ms: Option<i64>,
 }

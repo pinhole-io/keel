@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "downstream_request_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "idempotency_key": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "note": {
+      "type": "string"
+    },
+    "reconciled_at_ms": {
+      "type": "integer"
+    },
+    "state": {
+      "enum": [
+        "not_run",
+        "started",
+        "executed",
+        "failed",
+        "unknown",
+        "partial"
+      ],
+      "type": "string"
+    },
+    "verification_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^\\S+$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "verification_id",
+    "idempotency_key",
+    "state",
+    "reconciled_at_ms"
+  ],
+  "title": "ExecutionReport",
+  "type": "object"
+}

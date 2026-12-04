@@ -97,6 +97,7 @@ fn status(status: &Status) -> &'static str {
         Status::Verified => "verified",
         Status::Rejected => "rejected",
         Status::NeedsReview => "needs_review",
+        _ => "unknown",
     }
 }
 

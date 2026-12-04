@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use keel_protocol::{
     ActionAuthorization, ActionDecision, Alternative, CheckRecord, Claim, ClaimKind, ClaimVerdict,
-    Draft, ExecutionState, Feedback, Provenance, ReasonCode, Receipt, RenderDocument, RenderRun,
-    Span, Status, TrustTier, Verdict, VerificationId,
+    Draft, ExecutionState, Feedback, PROTOCOL_VERSION, PinnedContext, Provenance, RECEIPT_DOMAIN,
+    ReasonCode, Receipt, RenderDocument, RenderRun, SignedEnvelope, Span, Status, TrustTier,
+    Verdict, VerificationId, canonical_sha256_hex,
 };
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -16,14 +17,14 @@ use crate::decide::{ChoiceAnswer, ChoiceCall, ChoiceOption, Decider};
 use crate::engine::Engine;
 use crate::error::{KeelError, StoreError};
 use crate::formula::{Arg, FunctionArgs, literals_match, parse_formula};
-use crate::hashutil::sha256_hex;
+use crate::hashutil::{NORMALIZER_VERSION, sha256_hex};
 use crate::ingest::{overlap_score, tier_parse};
 use crate::normalizer::{ParseHints, canonicalize, parse_quantity};
 use crate::policy::Policy;
 use crate::quantity::{
     Quantity, format_fixed, format_grouped, parse_canonical_rational, round_half_even,
 };
-use crate::record::{StoredCase, StoredNumber, StoredSource};
+use crate::record::{ResolvedActionSnapshot, StoredCase, StoredNumber, StoredSource};
 use crate::store::AttemptKey;
 
 struct Transcripts {
@@ -36,9 +37,10 @@ pub(crate) async fn submit(
     draft: Draft,
     persist: bool,
 ) -> Result<Receipt, KeelError> {
-    submit_with(
+    submit_with_context(
         engine,
         draft,
+        PinnedContext::default(),
         persist,
         &engine.policy,
         engine.decider.as_ref(),
@@ -53,6 +55,25 @@ pub(crate) async fn submit_with(
     policy: &Policy,
     decider: &dyn Decider,
 ) -> Result<Receipt, KeelError> {
+    submit_with_context(
+        engine,
+        draft,
+        PinnedContext::default(),
+        persist,
+        policy,
+        decider,
+    )
+    .await
+}
+
+pub(crate) async fn submit_with_context(
+    engine: &Engine,
+    draft: Draft,
+    pinned: PinnedContext,
+    persist: bool,
+    policy: &Policy,
+    decider: &dyn Decider,
+) -> Result<Receipt, KeelError> {
     if engine
         .store
         .pause_get("agent", draft.agent_id.as_str())
@@ -61,6 +82,7 @@ pub(crate) async fn submit_with(
         return rejected(
             engine,
             &draft,
+            policy,
             ReasonCode::Paused,
             "agent is paused",
             persist,
@@ -71,14 +93,15 @@ pub(crate) async fn submit_with(
         return rejected(
             engine,
             &draft,
+            policy,
             ReasonCode::Bounds,
             "draft exceeds a bound",
             persist,
         )
         .await;
     }
-    let body_hash =
-        sha256_hex(&serde_json::to_vec(&draft).map_err(|err| KeelError::Store(err.to_string()))?);
+    let body_hash = canonical_sha256_hex(&(&draft, &pinned))?;
+    let draft_hash = canonical_sha256_hex(&draft)?;
     if persist && let Some(existing) = engine.store.get_draft_hash(draft.draft_id.as_str()).await? {
         if existing != body_hash {
             return Err(KeelError::DraftConflict {
@@ -97,6 +120,7 @@ pub(crate) async fn submit_with(
         return rejected(
             engine,
             &draft,
+            policy,
             ReasonCode::UnknownIntent,
             "unknown intent",
             persist,
@@ -108,6 +132,7 @@ pub(crate) async fn submit_with(
         return rejected(
             engine,
             &draft,
+            policy,
             ReasonCode::UnknownIntent,
             "unknown intent",
             persist,
@@ -118,6 +143,7 @@ pub(crate) async fn submit_with(
         return rejected(
             engine,
             &draft,
+            policy,
             ReasonCode::InvalidDraft,
             "intent bans actions",
             persist,
@@ -128,6 +154,7 @@ pub(crate) async fn submit_with(
         return rejected(
             engine,
             &draft,
+            policy,
             ReasonCode::CoverageGap,
             "a sentence is uncovered",
             persist,
@@ -135,11 +162,13 @@ pub(crate) async fn submit_with(
         .await;
     }
     let mut sources = Vec::new();
+    let mut parent_receipt_hashes = Vec::new();
     for id in &draft.inputs {
         let Some(source) = engine.store.get_source(id.as_str()).await? else {
             return rejected(
                 engine,
                 &draft,
+                policy,
                 ReasonCode::SourceInvalid,
                 "missing input",
                 persist,
@@ -156,11 +185,15 @@ pub(crate) async fn submit_with(
             return rejected(
                 engine,
                 &draft,
+                policy,
                 ReasonCode::SourceInvalid,
                 "stale or invalid input",
                 persist,
             )
             .await;
+        }
+        if let Some(parent_case) = engine.store.get_case(id.as_str()).await? {
+            parent_receipt_hashes.push(canonical_sha256_hex(&parent_case.receipt)?);
         }
         let allowed = draft
             .allow_quarantined
@@ -170,6 +203,7 @@ pub(crate) async fn submit_with(
             return rejected(
                 engine,
                 &draft,
+                policy,
                 ReasonCode::SourceInvalid,
                 "quarantined input",
                 persist,
@@ -191,7 +225,7 @@ pub(crate) async fn submit_with(
         }
     };
     if !failed_spans.is_empty() {
-        return rejected_quantities(engine, &draft, &failed_spans, persist).await;
+        return rejected_quantities(engine, &draft, policy, &failed_spans, persist).await;
     }
     for clause in &intent.required_clauses {
         let cited = draft.claims.iter().any(|claim| {
@@ -207,6 +241,7 @@ pub(crate) async fn submit_with(
             return rejected(
                 engine,
                 &draft,
+                policy,
                 ReasonCode::CoverageGap,
                 "required clause is missing",
                 persist,
@@ -225,6 +260,7 @@ pub(crate) async fn submit_with(
             return rejected(
                 engine,
                 &draft,
+                policy,
                 ReasonCode::CoverageGap,
                 "required field is missing",
                 persist,
@@ -341,29 +377,41 @@ pub(crate) async fn submit_with(
         .iter()
         .map(|source| source.source_hash.clone())
         .collect();
+    let policy_hash = policy.policy_hash()?;
+    let issued_at_ms = engine.clock.now_ms();
+    let expires_at_ms = engine
+        .receipt_ttl_ms
+        .map(|ttl| issued_at_ms.saturating_add(i64::try_from(ttl).unwrap_or(0)));
     let mut actions = Vec::new();
+    let mut resolved_actions: BTreeMap<String, ResolvedActionSnapshot> = BTreeMap::new();
     let mut feedback = feedback_from(&verdicts);
     if status == Status::Verified && !draft.actions.is_empty() && persist {
         let cited = cited_clauses(&draft, &verdicts);
         let quarantined = sources.iter().any(|source| source.quarantined);
         let provisional = !evidence_meets_tier(&verdicts);
-        let outcome = crate::action::run_actions(
+        let quantities = collect_verified_quantities(engine, &draft, &sources, policy);
+        let outcome = crate::action::run_actions(crate::action::ActionRunContext {
             engine,
-            verification_id.as_str(),
-            &draft.actions,
-            &hashes,
-            crate::action::ActionGate {
+            verification_id: verification_id.as_str(),
+            draft_hash: &draft_hash,
+            policy_hash: &policy_hash,
+            actions: &draft.actions,
+            pinned: &pinned,
+            quantities: &quantities,
+            evidence_hashes: &hashes,
+            gate: crate::action::ActionGate {
                 preconditions_ok: !provisional,
                 quarantined,
                 contradicted: contradicted_precondition,
                 stricter,
             },
-            &sources,
-            &cited,
-        )
+            sources: &sources,
+            cited_clauses: &cited,
+        })
         .await?;
         status = outcome.status;
         actions = outcome.decisions;
+        resolved_actions = outcome.resolved;
         if let Some(code) = outcome.feedback_code {
             feedback.push(note(None, code, &outcome.detail));
         }
@@ -377,19 +425,28 @@ pub(crate) async fn submit_with(
                 execution: ExecutionState::NotRun,
                 evidence_hashes: hashes.clone(),
                 idempotency_key: action.idempotency_key.clone(),
+                approval: None,
+                downstream_request_id: None,
+                reconciled_at_ms: None,
             })
             .collect();
     }
     let (rendered_text, render) = if status == Status::Verified {
-        let doc = render_doc(engine, &draft, &verdicts, &sources, policy);
-        let plain = doc.plain();
+        let (plain, doc) = finalize_verified_render(engine, &draft, &verdicts, &sources, policy);
         (Some(plain), Some(doc))
     } else {
         (None, None)
     };
     let receipt = Receipt {
+        protocol_version: PROTOCOL_VERSION.to_string(),
         verification_id: verification_id.clone(),
         draft_id: draft.draft_id.clone(),
+        policy_id: policy.policy_id.clone(),
+        policy_hash,
+        draft_hash,
+        normalizer_version: NORMALIZER_VERSION.to_string(),
+        issued_at_ms,
+        expires_at_ms,
         status,
         rendered_text: rendered_text.clone(),
         render,
@@ -398,7 +455,24 @@ pub(crate) async fn submit_with(
         feedback,
         provenance: Provenance {
             depends_on: draft.inputs.clone(),
+            parent_receipt_hashes,
         },
+    };
+    let signed_receipt = if persist {
+        engine
+            .receipt_signer
+            .as_ref()
+            .map(|signer| {
+                SignedEnvelope::sign(
+                    RECEIPT_DOMAIN,
+                    receipt.clone(),
+                    signer,
+                    engine.receipt_key_id.clone(),
+                )
+            })
+            .transpose()?
+    } else {
+        None
     };
     if persist {
         let case = StoredCase {
@@ -411,6 +485,9 @@ pub(crate) async fn submit_with(
             rendered_text,
             draft: draft.clone(),
             receipt: receipt.clone(),
+            signed_receipt,
+            pinned,
+            resolved_actions,
             policy_id: policy.policy_id.clone(),
             stale: false,
             transcripts: transcripts.answers,
@@ -443,6 +520,7 @@ fn structural_bounds(engine: &Engine, draft: &Draft) -> Result<(), ()> {
 async fn rejected(
     engine: &Engine,
     draft: &Draft,
+    policy: &Policy,
     code: ReasonCode,
     detail: &str,
     persist: bool,
@@ -454,9 +532,20 @@ async fn rejected(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
     .map_err(|_| KeelError::Store("id".to_string()))?;
+    let issued_at_ms = engine.clock.now_ms();
+    let expires_at_ms = engine
+        .receipt_ttl_ms
+        .map(|ttl| issued_at_ms.saturating_add(i64::try_from(ttl).unwrap_or(0)));
     let receipt = Receipt {
+        protocol_version: PROTOCOL_VERSION.to_string(),
         verification_id,
         draft_id: draft.draft_id.clone(),
+        policy_id: policy.policy_id.clone(),
+        policy_hash: policy.policy_hash().unwrap_or_default(),
+        draft_hash: canonical_sha256_hex(draft).unwrap_or_default(),
+        normalizer_version: NORMALIZER_VERSION.to_string(),
+        issued_at_ms,
+        expires_at_ms,
         status: Status::Rejected,
         rendered_text: None,
         render: None,
@@ -465,6 +554,7 @@ async fn rejected(
         feedback: vec![note(None, code, detail)],
         provenance: Provenance {
             depends_on: draft.inputs.clone(),
+            parent_receipt_hashes: Vec::new(),
         },
     };
     if persist {
@@ -663,6 +753,7 @@ fn contains_bounded(text: &str, slice: &str) -> bool {
 async fn rejected_quantities(
     engine: &Engine,
     draft: &Draft,
+    policy: &Policy,
     spans: &[Span],
     persist: bool,
 ) -> Result<Receipt, KeelError> {
@@ -684,12 +775,13 @@ async fn rejected_quantities(
             &format!("raw quantity at {}..{}", span.start, span.end),
         ));
     }
-    rejected_notes(engine, draft, feedback, persist).await
+    rejected_notes(engine, draft, policy, feedback, persist).await
 }
 
 async fn rejected_notes(
     engine: &Engine,
     draft: &Draft,
+    policy: &Policy,
     feedback: Vec<Feedback>,
     persist: bool,
 ) -> Result<Receipt, KeelError> {
@@ -700,9 +792,20 @@ async fn rejected_notes(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
     .map_err(|_| KeelError::Store("id".to_string()))?;
+    let issued_at_ms = engine.clock.now_ms();
+    let expires_at_ms = engine
+        .receipt_ttl_ms
+        .map(|ttl| issued_at_ms.saturating_add(i64::try_from(ttl).unwrap_or(0)));
     let receipt = Receipt {
+        protocol_version: PROTOCOL_VERSION.to_string(),
         verification_id,
         draft_id: draft.draft_id.clone(),
+        policy_id: policy.policy_id.clone(),
+        policy_hash: policy.policy_hash().unwrap_or_default(),
+        draft_hash: canonical_sha256_hex(draft).unwrap_or_default(),
+        normalizer_version: NORMALIZER_VERSION.to_string(),
+        issued_at_ms,
+        expires_at_ms,
         status: Status::Rejected,
         rendered_text: None,
         render: None,
@@ -711,6 +814,7 @@ async fn rejected_notes(
         feedback,
         provenance: Provenance {
             depends_on: draft.inputs.clone(),
+            parent_receipt_hashes: Vec::new(),
         },
     };
     if persist {
@@ -1517,6 +1621,50 @@ fn formal_values(
     values
 }
 
+pub(crate) fn finalize_verified_render(
+    engine: &Engine,
+    draft: &Draft,
+    verdicts: &[ClaimVerdict],
+    sources: &[StoredSource],
+    policy: &Policy,
+) -> (String, RenderDocument) {
+    let doc = render_doc(engine, draft, verdicts, sources, policy);
+    let plain = doc.plain();
+    (plain, doc)
+}
+
+fn collect_verified_quantities(
+    engine: &Engine,
+    draft: &Draft,
+    sources: &[StoredSource],
+    policy: &Policy,
+) -> BTreeMap<String, Quantity> {
+    let mut out = BTreeMap::new();
+    for source in sources {
+        for number in &source.numbers {
+            if let Some(qty) = quantity_of(number) {
+                out.insert(number.token_id.clone(), qty);
+            }
+        }
+    }
+    for (token_id, expression) in &draft.expressions {
+        if let Ok(formula) = parse_formula(&expression.formula, engine.bounds.max_formula_depth)
+            && let Some(function) = engine.functions.get(&formula.name)
+            && let Ok(value) = compute_call(function, &formula, sources)
+            && let Some(field) = policy.fields.get(expression.field.as_str())
+        {
+            let unit = if value.unit == "1" {
+                field.unit.clone()
+            } else {
+                value.unit.clone()
+            };
+            let rounded = Quantity::new(round_half_even(&value.value, field.precision), unit);
+            out.insert(token_id.clone(), rounded);
+        }
+    }
+    out
+}
+
 fn render_doc(
     engine: &Engine,
     draft: &Draft,
@@ -1645,6 +1793,7 @@ fn status_name(status: Status) -> String {
         Status::Verified => "verified".to_string(),
         Status::Rejected => "rejected".to_string(),
         Status::NeedsReview => "needs_review".to_string(),
+        _ => "unknown".to_string(),
     }
 }
 
@@ -1720,7 +1869,7 @@ async fn maybe_pause(
     Ok(())
 }
 
-async fn register_receipt_source(
+pub(crate) async fn register_receipt_source(
     engine: &Engine,
     receipt: &Receipt,
     sources: &[StoredSource],

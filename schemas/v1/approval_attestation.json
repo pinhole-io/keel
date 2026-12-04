@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "action_hash": {
+      "type": "string"
+    },
+    "approver_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "approver_role": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "decision": {
+      "enum": [
+        "approve",
+        "deny"
+      ],
+      "type": "string"
+    },
+    "draft_hash": {
+      "type": "string"
+    },
+    "escalation_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^\\S+$",
+      "type": "string"
+    },
+    "expires_at_ms": {
+      "type": "integer"
+    },
+    "issued_at_ms": {
+      "type": "integer"
+    },
+    "policy_hash": {
+      "type": "string"
+    },
+    "verification_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^\\S+$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "escalation_id",
+    "verification_id",
+    "draft_hash",
+    "action_hash",
+    "policy_hash",
+    "approver_id",
+    "approver_role",
+    "decision",
+    "issued_at_ms",
+    "expires_at_ms"
+  ],
+  "title": "ApprovalAttestation",
+  "type": "object"
+}

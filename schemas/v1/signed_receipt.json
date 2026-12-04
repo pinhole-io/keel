@@ -1,0 +1,635 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "algorithm": {
+      "enum": [
+        "ed25519",
+        "ed25519_ml_dsa_65"
+      ],
+      "type": "string"
+    },
+    "domain": {
+      "const": "keel-receipt-v1",
+      "type": "string"
+    },
+    "key_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "payload": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "approval": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "action_hash": {
+                        "type": "string"
+                      },
+                      "draft_hash": {
+                        "type": "string"
+                      },
+                      "escalation_id": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "pattern": "^\\S+$",
+                        "type": "string"
+                      },
+                      "expires_at_ms": {
+                        "type": "integer"
+                      },
+                      "policy_hash": {
+                        "type": "string"
+                      },
+                      "required_roles": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "escalation_id",
+                      "action_hash",
+                      "draft_hash",
+                      "policy_hash",
+                      "required_roles",
+                      "expires_at_ms"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "decision": {
+                "enum": [
+                  "authorized",
+                  "requires_approval",
+                  "blocked"
+                ],
+                "type": "string"
+              },
+              "downstream_request_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "evidence_hashes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "execution": {
+                "enum": [
+                  "not_run",
+                  "started",
+                  "executed",
+                  "failed",
+                  "unknown",
+                  "partial"
+                ],
+                "type": "string"
+              },
+              "idempotency_key": {
+                "type": "string"
+              },
+              "reconciled_at_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "decision",
+              "execution",
+              "evidence_hashes",
+              "idempotency_key"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "claims": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "alternatives": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "preference": {
+                      "type": "number"
+                    },
+                    "reasons": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "source_id": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "pattern": "^\\S+$",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "source_id",
+                    "value",
+                    "preference",
+                    "reasons"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "attempts": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "checks": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "choice": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "confidence": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "model": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "option_order": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "prompt_hash": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "result": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "result"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "claim_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^\\S+$",
+                "type": "string"
+              },
+              "depends_on": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "evidence": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "floor_tier": {
+                      "enum": [
+                        "provisional",
+                        "verified",
+                        "authoritative"
+                      ],
+                      "type": "string"
+                    },
+                    "quote": {
+                      "type": "string"
+                    },
+                    "source_hash": {
+                      "type": "string"
+                    },
+                    "source_id": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "pattern": "^\\S+$",
+                      "type": "string"
+                    },
+                    "span": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    },
+                    "trust_tier": {
+                      "enum": [
+                        "provisional",
+                        "verified",
+                        "authoritative"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "source_id",
+                    "source_hash",
+                    "trust_tier",
+                    "floor_tier",
+                    "span",
+                    "quote"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "expression": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "fact",
+                  "number",
+                  "identifier",
+                  "date",
+                  "ordinal",
+                  "version",
+                  "computed",
+                  "inference"
+                ],
+                "type": "string"
+              },
+              "policy_refs": {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^\\S+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "premises": {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^\\S+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "text": {
+                "type": "string"
+              },
+              "verdict": {
+                "enum": [
+                  "grounded",
+                  "contradicted",
+                  "ungrounded",
+                  "source_invalid",
+                  "needs_review"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim_id",
+              "kind",
+              "text",
+              "verdict",
+              "evidence",
+              "checks",
+              "expression",
+              "premises",
+              "depends_on",
+              "alternatives",
+              "attempts",
+              "policy_refs"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "draft_hash": {
+          "type": "string"
+        },
+        "draft_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^\\S+$",
+          "type": "string"
+        },
+        "expires_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "feedback": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "claim_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "type": "string"
+              },
+              "missing": {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^\\S+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "reason_code": {
+                "enum": [
+                  "bounds",
+                  "unknown_intent",
+                  "coverage_gap",
+                  "raw_quantity",
+                  "unknown_token",
+                  "ambiguous_number",
+                  "ungrounded",
+                  "contradicted",
+                  "source_invalid",
+                  "below_threshold",
+                  "policy_literal",
+                  "wrong_formula",
+                  "rounding",
+                  "provisional_only",
+                  "quarantined_action",
+                  "lock_held",
+                  "idempotent_in_flight",
+                  "paused",
+                  "attempt_limit",
+                  "volatile_changed",
+                  "unsupported",
+                  "draft_conflict",
+                  "vague_clause",
+                  "invalid_draft",
+                  "approval_required",
+                  "approval_invalid",
+                  "approval_expired",
+                  "pinned_param_violation",
+                  "execution_unknown"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim_id",
+              "reason_code",
+              "detail",
+              "missing"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "issued_at_ms": {
+          "type": "integer"
+        },
+        "normalizer_version": {
+          "type": "string"
+        },
+        "policy_hash": {
+          "type": "string"
+        },
+        "policy_id": {
+          "type": "string"
+        },
+        "protocol_version": {
+          "const": "keel/1",
+          "type": "string"
+        },
+        "provenance": {
+          "additionalProperties": false,
+          "properties": {
+            "depends_on": {
+              "items": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^\\S+$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "parent_receipt_hashes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "depends_on"
+          ],
+          "type": "object"
+        },
+        "render": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "runs": {
+                  "items": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "text": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "text"
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "claim_id": {
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "pattern": "^\\S+$",
+                            "type": "string"
+                          },
+                          "source_id": {
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "pattern": "^\\S+$",
+                            "type": "string"
+                          },
+                          "span": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "end": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "start": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "start",
+                              "end"
+                            ],
+                            "type": "object"
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "citation"
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "text",
+                          "claim_id",
+                          "source_id",
+                          "span"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "runs"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "rendered_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "enum": [
+            "verified",
+            "rejected",
+            "needs_review"
+          ],
+          "type": "string"
+        },
+        "verification_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^\\S+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "verification_id",
+        "draft_id",
+        "status",
+        "rendered_text",
+        "render",
+        "claims",
+        "actions",
+        "feedback",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "payload_hash": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "protocol_version": {
+      "const": "keel/1",
+      "type": "string"
+    },
+    "signature": {
+      "pattern": "^[0-9a-f]+$",
+      "type": "string"
+    },
+    "signer": {
+      "pattern": "^[0-9a-f]+$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "domain",
+    "algorithm",
+    "payload_hash",
+    "signer",
+    "signature",
+    "payload"
+  ],
+  "title": "SignedReceipt",
+  "type": "object"
+}

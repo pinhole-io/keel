@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 use crate::{ClaimId, ClaimKind, PolicyRef, SourceId};
 
 /// Trust assigned to a source. Preconditions use the minimum original tier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustTier {
     /// Agent-added or tool-inherited low trust.
+    #[default]
     Provisional,
     /// An earlier engine receipt.
     Verified,
@@ -24,6 +26,7 @@ impl TrustTier {
 }
 
 /// Outcome of one claim.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -133,6 +136,7 @@ pub struct ClaimVerdict {
 }
 
 /// Why a draft or claim failed. Agents can branch on the code.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasonCode {
@@ -184,6 +188,16 @@ pub enum ReasonCode {
     VagueClause,
     /// The quoted text failed a structural check.
     InvalidDraft,
+    /// Action execution requires a signed human approval attestation.
+    ApprovalRequired,
+    /// Submitted approval attestation failed signature, role, or binding verification.
+    ApprovalInvalid,
+    /// Submitted approval attestation or challenge has expired.
+    ApprovalExpired,
+    /// Draft supplied or omitted a host-pinned or token-required action parameter.
+    PinnedParamViolation,
+    /// Prior execution ended in an unknown or partial state and must be reconciled before retry.
+    ExecutionUnknown,
 }
 
 /// One repair note. `detail` carries ids and hashes, not source bodies.

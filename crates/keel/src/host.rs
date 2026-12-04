@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use keel_protocol::{
-    Claim, ClaimId, ClaimKind, Draft, DraftId, Feedback, IntentId, ReasonCode, Receipt, SourceId,
-    Status, TrustTier, VerificationId,
+    ApprovalAttestation, Claim, ClaimId, ClaimKind, Draft, DraftId, ExecutionReport, Feedback,
+    HANDOFF_DOMAIN, HandoffEnvelope, IntentId, PROTOCOL_VERSION, PinnedContext, ReasonCode,
+    Receipt, SignedEnvelope, SourceId, Status, TrustTier, VerificationId, verify_handoff,
 };
 
 use crate::engine::{
@@ -15,7 +16,7 @@ use crate::engine::{
     ProposedCall, ReturnDecision, ToolResult, TurnClose, Verifier,
 };
 use crate::error::KeelError;
-use crate::ingest::{self, RawBody, RawSource};
+use crate::ingest::{self, RawBody, RawSource, tier_name};
 use crate::judge;
 use crate::policy::ActionMode;
 use crate::record::StoredSource;
@@ -33,6 +34,22 @@ impl Verifier for Keel {
         judge::submit(&self.engine, draft, true).await
     }
 
+    async fn submit_draft_with_context(
+        &self,
+        draft: keel_protocol::Draft,
+        pinned: PinnedContext,
+    ) -> Result<keel_protocol::Receipt, KeelError> {
+        judge::submit_with_context(
+            &self.engine,
+            draft,
+            pinned,
+            true,
+            &self.engine.policy,
+            self.engine.decider.as_ref(),
+        )
+        .await
+    }
+
     async fn get_receipt(
         &self,
         id: &VerificationId,
@@ -43,6 +60,74 @@ impl Verifier for Keel {
             .get_case(id.as_str())
             .await?
             .map(|case| case.receipt))
+    }
+
+    async fn get_signed_receipt(
+        &self,
+        id: &VerificationId,
+    ) -> Result<Option<SignedEnvelope<Receipt>>, KeelError> {
+        Ok(self
+            .engine
+            .store
+            .get_case(id.as_str())
+            .await?
+            .and_then(|case| case.signed_receipt))
+    }
+
+    async fn submit_approval(
+        &self,
+        attestation: SignedEnvelope<ApprovalAttestation>,
+    ) -> Result<Receipt, KeelError> {
+        crate::action::submit_approval(&self.engine, attestation).await
+    }
+
+    async fn reconcile_action(&self, report: ExecutionReport) -> Result<Receipt, KeelError> {
+        crate::action::reconcile_action(&self.engine, report).await
+    }
+
+    async fn admit_envelope(
+        &self,
+        envelope: SignedEnvelope<HandoffEnvelope>,
+    ) -> Result<StoredSource, KeelError> {
+        verify_handoff(
+            &envelope,
+            &self.engine.trust_policy,
+            self.engine.clock.now_ms(),
+        )?;
+        let text = envelope
+            .payload
+            .receipt
+            .rendered_text
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| KeelError::Blocked {
+                code: ReasonCode::SourceInvalid,
+                detail: "handoff receipt has no rendered text".to_string(),
+            })?;
+        let floor = envelope.payload.floor_tier;
+        let raw = RawSource {
+            source_id: Some(envelope.payload.receipt.verification_id.to_string()),
+            adapter_id: "handoff".to_string(),
+            adapter_version: "1".to_string(),
+            trust_tier: TrustTier::Verified,
+            floor_tier: Some(floor),
+            citable: true,
+            retrieved_at_ms: Some(envelope.payload.receipt.issued_at_ms),
+            origins: envelope.payload.parent_digests.clone(),
+            body: RawBody::Text {
+                text,
+                locale: Some("us".to_string()),
+            },
+        };
+        let mut stored = ingest::ingest_lenient(&raw, &self.engine.policy)?;
+        stored.trust_tier = "verified".to_string();
+        stored.floor_tier = tier_name(floor);
+        let saved = store_source(&self.engine, stored).await?;
+        self.engine
+            .store
+            .append_ledger("admit_envelope", &saved.source_id)
+            .await?;
+        Ok(saved)
     }
 
     async fn find_evidence(&self, query: &EvidenceQuery) -> Result<Vec<EvidenceHit>, KeelError> {
@@ -136,7 +221,15 @@ impl Verifier for Keel {
                 receipt: None,
             });
         };
-        let receipt = judge::submit(&self.engine, draft, true).await?;
+        let receipt = judge::submit_with_context(
+            &self.engine,
+            draft,
+            call.pinned,
+            true,
+            &self.engine.policy,
+            self.engine.decider.as_ref(),
+        )
+        .await?;
         let allowed = receipt.status == keel_protocol::Status::Verified;
         Ok(CallDecision {
             allowed,
@@ -175,33 +268,55 @@ impl Verifier for Keel {
         &self,
         child: ChildReturn,
     ) -> Result<ReturnDecision, KeelError> {
-        let Some(receipt_id) = &child.receipt_id else {
-            return Ok(ReturnDecision {
-                allowed: false,
-                reason: Some(simple(ReasonCode::Ungrounded, "subagent has no receipt")),
-                notes_source: None,
-                receipt_source: None,
-            });
-        };
-        let Some(case) = self.engine.store.get_case(receipt_id.as_str()).await? else {
-            return Ok(ReturnDecision {
-                allowed: false,
-                reason: Some(simple(ReasonCode::SourceInvalid, "unknown receipt")),
-                notes_source: None,
-                receipt_source: None,
-            });
-        };
-        if case.status != "verified" {
-            return Ok(ReturnDecision {
-                allowed: false,
-                reason: Some(simple(ReasonCode::Ungrounded, "receipt is not verified")),
-                notes_source: None,
-                receipt_source: None,
-            });
-        }
-        let receipt_source = match self.engine.store.get_source(receipt_id.as_str()).await? {
-            Some(source) => SourceId::new(source.source_id).ok(),
-            None => None,
+        let receipt_source = if let Some(handoff) = child.handoff {
+            match self.admit_envelope(handoff).await {
+                Ok(stored) => SourceId::new(stored.source_id).ok(),
+                Err(KeelError::Blocked { code, detail }) => {
+                    return Ok(ReturnDecision {
+                        allowed: false,
+                        reason: Some(simple(code, &detail)),
+                        notes_source: None,
+                        receipt_source: None,
+                    });
+                }
+                Err(err) => {
+                    return Ok(ReturnDecision {
+                        allowed: false,
+                        reason: Some(simple(ReasonCode::ApprovalInvalid, &err.to_string())),
+                        notes_source: None,
+                        receipt_source: None,
+                    });
+                }
+            }
+        } else {
+            let Some(receipt_id) = &child.receipt_id else {
+                return Ok(ReturnDecision {
+                    allowed: false,
+                    reason: Some(simple(ReasonCode::Ungrounded, "subagent has no receipt")),
+                    notes_source: None,
+                    receipt_source: None,
+                });
+            };
+            let Some(case) = self.engine.store.get_case(receipt_id.as_str()).await? else {
+                return Ok(ReturnDecision {
+                    allowed: false,
+                    reason: Some(simple(ReasonCode::SourceInvalid, "unknown receipt")),
+                    notes_source: None,
+                    receipt_source: None,
+                });
+            };
+            if case.status != "verified" {
+                return Ok(ReturnDecision {
+                    allowed: false,
+                    reason: Some(simple(ReasonCode::Ungrounded, "receipt is not verified")),
+                    notes_source: None,
+                    receipt_source: None,
+                });
+            }
+            match self.engine.store.get_source(receipt_id.as_str()).await? {
+                Some(source) => SourceId::new(source.source_id).ok(),
+                None => None,
+            }
         };
         let notes_source = if let Some(notes) = child.notes.filter(|text| !text.trim().is_empty()) {
             let raw = RawSource {
@@ -340,18 +455,17 @@ fn sentence_feedback(text: &str, receipt: &Receipt) -> Vec<Feedback> {
 }
 
 fn sentence_of(item: &Feedback, text: &str, sentences: &[(usize, usize)]) -> String {
-    if let Some((start, end)) = quantity_span(&item.detail) {
-        if let Some(sentence) = sentences
+    if let Some((start, end)) = quantity_span(&item.detail)
+        && let Some(sentence) = sentences
             .iter()
             .find(|(sentence_start, sentence_end)| start >= *sentence_start && end <= *sentence_end)
-        {
-            return text[sentence.0..sentence.1].trim().to_string();
-        }
+    {
+        return text[sentence.0..sentence.1].trim().to_string();
     }
-    if let Some(id) = &item.claim_id {
-        if let Some(sentence) = claim_sentence(id.as_str(), text, sentences) {
-            return sentence;
-        }
+    if let Some(id) = &item.claim_id
+        && let Some(sentence) = claim_sentence(id.as_str(), text, sentences)
+    {
+        return sentence;
     }
     item.detail.clone()
 }
@@ -429,6 +543,62 @@ impl RemoteVerifier {
     }
 }
 
+impl Keel {
+    /// Export a verified receipt as a signed portable [`HandoffEnvelope`].
+    pub async fn export_handoff(
+        &self,
+        id: &VerificationId,
+    ) -> Result<SignedEnvelope<HandoffEnvelope>, KeelError> {
+        let Some(signer) = &self.engine.receipt_signer else {
+            return Err(KeelError::Blocked {
+                code: ReasonCode::Unsupported,
+                detail: "no receipt signing key configured".to_string(),
+            });
+        };
+        let Some(case) = self.engine.store.get_case(id.as_str()).await? else {
+            return Err(KeelError::Blocked {
+                code: ReasonCode::SourceInvalid,
+                detail: format!("unknown receipt {id}"),
+            });
+        };
+        if case.receipt.status != Status::Verified {
+            return Err(KeelError::Blocked {
+                code: ReasonCode::Ungrounded,
+                detail: "receipt is not verified".to_string(),
+            });
+        }
+        let floor_tier = case
+            .receipt
+            .claims
+            .iter()
+            .flat_map(|claim| claim.evidence.iter().map(|ev| ev.floor_tier))
+            .reduce(TrustTier::min)
+            .map(|tier| tier.min(TrustTier::Verified))
+            .unwrap_or(TrustTier::Verified);
+        let evidence_hashes: Vec<String> = case
+            .receipt
+            .claims
+            .iter()
+            .flat_map(|claim| claim.evidence.iter().map(|ev| ev.source_hash.clone()))
+            .collect();
+        let parent_digests = case.receipt.provenance.parent_receipt_hashes.clone();
+        let handoff = HandoffEnvelope {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            receipt: case.receipt,
+            evidence_hashes,
+            floor_tier,
+            parent_digests,
+            issuer_key_id: self.engine.receipt_key_id.clone(),
+        };
+        Ok(SignedEnvelope::sign(
+            HANDOFF_DOMAIN,
+            handoff,
+            signer,
+            self.engine.receipt_key_id.clone(),
+        )?)
+    }
+}
+
 /// Walk the ledger and report the first broken link.
 pub fn audit_chain(rows: &[crate::record::StoredLedger]) -> Result<(), String> {
     let mut prev = "0".repeat(64);
@@ -463,6 +633,7 @@ pub fn citation_markdown(doc: &keel_protocol::RenderDocument) -> String {
                     span.start, span.end
                 ));
             }
+            _ => {}
         }
     }
     out
