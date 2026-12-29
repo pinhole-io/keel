@@ -434,7 +434,7 @@ Checked-in JSON Schemas (Draft 2020-12) live in [`schemas/v1`](schemas/v1) for c
 - `execution_report.json`
 - `handoff_envelope.json`, `signed_handoff_envelope.json`, `trust_policy.json`
 
-[`crates/keel-protocol/tests/conformance.rs`](crates/keel-protocol/tests/conformance.rs) verifies schema freshness, RFC 8785 canonical byte vectors, SHA-256 digests, valid `Ed25519` and `Ed25519MlDsa65` envelopes, and negative tamper, domain, version, policy, provenance, and tier-inflation cases.
+[`crates/keel-protocol/tests/conformance/main.rs`](crates/keel-protocol/tests/conformance/main.rs) verifies schema freshness, RFC 8785 canonical byte vectors, SHA-256 digests, valid `Ed25519` and `Ed25519MlDsa65` envelopes, and negative tamper, domain, version, policy, provenance, and tier-inflation cases.
 
 ## Examples and pilots
 
@@ -464,6 +464,7 @@ cargo test -p keel-protocol --no-default-features
 cargo test -p keel-protocol --features crypto
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+bash scripts/check-max-lines.sh
 cargo doc --workspace --no-deps --all-features
 ```
 
