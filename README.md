@@ -10,6 +10,8 @@ Keel checks every claim against registered evidence, enforces exact decimal arit
 
 [Quick start](#quick-start) · [Install](#install) · [Architecture](#architecture) · [Protocol flows](#protocol-flows) · [Daemon and MCP](#daemon-and-mcp-keeld) · [Schemas](#schemas-and-conformance) · [Development](#development)
 
+Writing: [A number in a fluent sentence is still not evidence](https://blog.nyoung.dev/posts/a-number-in-a-sentence-is-not-evidence/)
+
 ## Contents
 
 - [Architecture](#architecture)
